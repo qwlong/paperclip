@@ -1645,7 +1645,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: Date; id: string } | null = null;
-  const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number }>();
+  const terminalInspections = new Map<string, {
+    revision: string; issueIds: Set<string>; nextAt: number; readinessKey: string;
+  }>();
+  // Git readiness per working tree, shared by every candidate on that tree for
+  // one backoff window. Many candidates can share one checkout, and pages of the
+  // same rotation would otherwise inspect it again on every page. Cleanup
+  // re-inspects afresh before deleting anything, so this only gates the scan.
+  const terminalReadinessByWorkingTree = new Map<string, {
+    inspection: ReturnType<typeof inspectGitCloseReadiness>; expiresAt: number;
+  }>();
   const terminalWorkspaceDeadlines = new Map<string, number>();
   let terminalSweepRescanRequested = false;
   // The reaper freezes an upper bound on updatedAt at the start of each
@@ -3196,6 +3205,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         compactionFailed: 0,
       };
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectGitCloseReadiness>>();
+      const sweepStartedAt = now().getTime();
+      for (const [id, inspection] of terminalInspections) {
+        if (inspection.nextAt <= sweepStartedAt) terminalInspections.delete(id);
+      }
+      for (const [key, entry] of terminalReadinessByWorkingTree) {
+        if (entry.expiresAt <= sweepStartedAt) terminalReadinessByWorkingTree.delete(key);
+      }
 
       for (const workspace of candidates) {
         signal?.throwIfAborted();
@@ -3258,8 +3274,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           else result.skippedActiveRun += 1;
           continue;
         }
+        let revision = "";
         if (opts.terminalWorkspaceInspectionBackoffMs) {
-          const revision = createHash("sha256").update(JSON.stringify([
+          revision = createHash("sha256").update(JSON.stringify([
             workspace.updatedAt, workspace.metadata,
             [...issueTree].sort((a, b) => a.id.localeCompare(b.id)),
           ])).digest("hex");
@@ -3268,11 +3285,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             result.skippedBackoff += 1;
             continue;
           }
-          if (terminalInspections.size >= 256) terminalInspections.delete(terminalInspections.keys().next().value!);
-          terminalInspections.set(workspace.id, {
-            revision, issueIds: new Set(issueTree.map(issue => issue.id)),
-            nextAt: now().getTime() + opts.terminalWorkspaceInspectionBackoffMs,
-          });
         }
         const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
         const createdByRuntime = workspace.providerType === "git_worktree"
@@ -3281,6 +3293,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const readinessKey = workspacePath
           ? JSON.stringify([workspace.companyId, workspacePath, workspace.baseRef, workspace.branchName, createdByRuntime])
           : `workspace:${workspace.id}`;
+        if (opts.terminalWorkspaceInspectionBackoffMs) {
+          const nextAt = now().getTime() + opts.terminalWorkspaceInspectionBackoffMs;
+          terminalInspections.set(workspace.id, {
+            revision,
+            issueIds: new Set(issueTree.map(issue => issue.id)),
+            nextAt,
+            readinessKey,
+          });
+          const shared = terminalReadinessByWorkingTree.get(readinessKey);
+          if (!shared || shared.expiresAt <= now().getTime()) {
+            const fresh = inspectGitCloseReadiness(toExecutionWorkspace(workspace));
+            terminalReadinessByWorkingTree.set(readinessKey, { inspection: fresh, expiresAt: nextAt });
+            fresh.catch(() => {
+              if (terminalReadinessByWorkingTree.get(readinessKey)?.inspection === fresh) {
+                terminalReadinessByWorkingTree.delete(readinessKey);
+              }
+            });
+          }
+          readinessByWorkingTree.set(readinessKey, terminalReadinessByWorkingTree.get(readinessKey)!.inspection);
+        }
         let inspection = readinessByWorkingTree.get(readinessKey);
         if (!inspection) {
           inspection = inspectGitCloseReadiness(toExecutionWorkspace(workspace));
@@ -3562,10 +3594,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>) => {
       if (terminalSweepInProgress || terminalSweepCursor !== null) terminalSweepRescanRequested = true;
       pullRequestStateCache.clear();
-      if (!hints) { terminalInspections.clear(); return; }
+      if (!hints) { terminalInspections.clear(); terminalReadinessByWorkingTree.clear(); return; }
       for (const [id, inspection] of terminalInspections) {
         if (hints.has(`workspace:${id}`) || [...inspection.issueIds].some(issueId => hints.has(`issue:${issueId}`))) {
           terminalInspections.delete(id);
+          terminalReadinessByWorkingTree.delete(inspection.readinessKey);
         }
       }
     },
