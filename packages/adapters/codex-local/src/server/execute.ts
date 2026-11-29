@@ -93,6 +93,7 @@ import {
   resolveCodexAuthPrecedence,
 } from "./auth-precedence.js";
 import { prepareCodexRuntimeConfig } from "./runtime-config.js";
+import { pruneStaleCodexRuntimeHomes } from "./codex-runtime-home-prune.js";
 import { resolveCodexDesiredSkillNames } from "./skills.js";
 import { buildCodexExecArgs } from "./codex-args.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
@@ -738,6 +739,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const defaultCodexHome = resolveManagedCodexHomeDir(process.env, agent.companyId);
   const effectiveCodexHome = configuredCodexHome ?? defaultCodexHome;
   await fs.mkdir(effectiveCodexHome, { recursive: true });
+  if (runtimeSkillDigest && configuredCodexHome) {
+    const removedHomes = await pruneStaleCodexRuntimeHomes({
+      agentRuntimesDir: path.dirname(configuredCodexHome),
+      currentHome: configuredCodexHome,
+    });
+    if (removedHomes.length > 0) {
+      await onLog("stdout", `[paperclip] Removed ${removedHomes.length} superseded Codex runtime home(s) for this agent.\n`);
+    }
+  }
 
   // Never launch a managed CODEX_HOME with no credentials. Without auth.json
   // and with OPENAI_API_KEY="" the provider rejects every request with
