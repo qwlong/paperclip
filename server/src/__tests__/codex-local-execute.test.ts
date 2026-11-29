@@ -1762,6 +1762,68 @@ process.exit(1);
     }
   });
 
+  it("removes an agent's idle superseded runtime homes when it launches a managed runtime home", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-prune-"));
+    const workspace = path.join(root, "workspace");
+    const command = path.join(root, "codex");
+    const capture = path.join(root, "capture.json");
+    const sourceHome = path.join(root, "selected-account");
+    const skillSource = path.join(root, "skill-v1");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(sourceHome, { recursive: true });
+    await fs.mkdir(skillSource, { recursive: true });
+    await fs.writeFile(path.join(sourceHome, "auth.json"), fakeCodexAuthJson);
+    await fs.writeFile(path.join(skillSource, "SKILL.md"), "# AgentMail\nAssigned inbox one.");
+    await writeFakeCodexCommand(command);
+    const keys = ["PAPERCLIP_HOME", "PAPERCLIP_INSTANCE_ID", "CODEX_HOME"] as const;
+    const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip");
+    process.env.PAPERCLIP_INSTANCE_ID = "prune";
+    process.env.CODEX_HOME = sourceHome;
+    const config = {
+      engine: "cli", command, cwd: workspace,
+      env: { PAPERCLIP_TEST_CAPTURE_PATH: capture },
+      paperclipSkillSync: { desiredSkills: ["paperclipai/paperclip/agentmail"] },
+      paperclipRuntimeSkills: [{ key: "paperclipai/paperclip/agentmail", runtimeName: "agentmail", source: skillSource }],
+    };
+    const invoke = async () => {
+      const result = await execute({ runId: "run-prune",
+        agent: { id: "agent-1", companyId: "company-1", name: "Email agent", adapterType: "codex_local", adapterConfig: config },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config, context: {}, authToken: "test-token", onLog: async () => {},
+      });
+      expect(result.exitCode).toBe(0);
+      return JSON.parse(await fs.readFile(capture, "utf8")) as CapturePayload;
+    };
+    const makeIdleHome = async (agentRuntimesDir: string, seed: string, idleHours: number) => {
+      const home = path.join(agentRuntimesDir, seed.repeat(64));
+      await fs.mkdir(path.join(home, "sessions"), { recursive: true });
+      await fs.writeFile(path.join(home, "logs_2.sqlite"), "x");
+      const seconds = (Date.now() - idleHours * 60 * 60 * 1000) / 1000;
+      for (const target of [path.join(home, "logs_2.sqlite"), path.join(home, "sessions"), home]) {
+        await fs.utimes(target, seconds, seconds);
+      }
+      return home;
+    };
+    try {
+      const first = await invoke();
+      expect(first.codexHome).toContain("skill-runtimes/agent-1/");
+      const agentRuntimesDir = path.dirname(first.codexHome!);
+      const newerIdle = await makeIdleHome(agentRuntimesDir, "1", 48);
+      const olderIdle = await makeIdleHome(agentRuntimesDir, "2", 72);
+
+      const second = await invoke();
+
+      expect(second.codexHome).toBe(first.codexHome);
+      await expect(fs.stat(second.codexHome!)).resolves.toBeTruthy();
+      await expect(fs.stat(newerIdle)).resolves.toBeTruthy();
+      await expect(fs.stat(olderIdle)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; }
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("respects an explicit CODEX_HOME config override even in worktree mode", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-explicit-"));
     const workspace = path.join(root, "workspace");
