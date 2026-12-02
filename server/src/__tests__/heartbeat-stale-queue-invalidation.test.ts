@@ -184,6 +184,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     // the TRUNCATE below runs.
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await cleanupHeartbeatInvalidationFixture(db);
+    await db.delete(authUsers).where(eq(authUsers.id, "responsible-user"));
   });
 
   afterAll(async () => {
@@ -199,6 +200,22 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
+    });
+    // Admission intersects agent authority with an existing responsible user
+    // and that user's active company membership.
+    await db.insert(authUsers).values({
+      id: "responsible-user",
+      name: "Fixture user",
+      email: "responsible-user@example.test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "responsible-user",
+      status: "active",
+      membershipRole: "member",
     });
     await db.insert(agents).values({
       id: agentId,
@@ -822,13 +839,6 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
   it.each([false, true])("delivers a queued message whose interrupt stopped the run before its adapter started (sweep first=%s)", async sweepFirst => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, agentId));
-    await db.insert(authUsers).values({
-      id: "responsible-user", name: "Responsible user", email: "prestart-interrupt@example.test",
-      createdAt: new Date(), updatedAt: new Date(),
-    }).onConflictDoNothing();
-    await db.insert(companyMemberships).values({
-      companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member",
-    });
     const issueId = randomUUID();
     await db.insert(issues).values({
       id: issueId,

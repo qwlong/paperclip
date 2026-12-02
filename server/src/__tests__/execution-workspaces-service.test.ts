@@ -626,6 +626,62 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     } finally { scan.mockRestore(); }
   });
 
+  it.each([1, 300])(
+    "scans a shared working tree once per backoff window across pages and rotations (%i extra candidates)",
+    async (extra) => {
+      const seed = await seedTerminalWorkspace();
+      const [original] = await db.select().from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+      await db.insert(executionWorkspaces).values(Array.from({ length: extra }, (_, i) => ({
+        ...original!, id: randomUUID(), name: `Shared ${i}`, updatedAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
+      })));
+      let clock = Date.now();
+      const service = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
+        now: () => new Date(clock),
+      });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      const readinessScans = () => scan.mock.calls
+        .filter(([input]) => input.operation === "execution_workspaces.close_readiness_status").length;
+      try {
+        const sweepRotation = async () => {
+          do { await service.sweepTerminalWorkspaces(50); } while (service.hasTerminalWorkspaceSweepContinuation());
+        };
+        await sweepRotation();
+        expect(readinessScans()).toBe(1);
+        service.terminalWorkspaceWorkSettled(new Set(["issue:unrelated"]));
+        clock += 60_000;
+        await sweepRotation();
+        expect(readinessScans()).toBe(1);
+        clock += 300_000;
+        await sweepRotation();
+        expect(readinessScans()).toBe(2);
+      } finally { scan.mockRestore(); }
+    },
+  );
+
+  it.each(["workspace", "issue"] as const)(
+    "rescans a shared working tree within the backoff window when a %s hint names one of its candidates",
+    async (kind) => {
+      const seed = await seedTerminalWorkspace();
+      const service = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
+      });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      const readinessScans = () => scan.mock.calls
+        .filter(([input]) => input.operation === "execution_workspaces.close_readiness_status").length;
+      try {
+        await service.sweepTerminalWorkspaces();
+        expect(readinessScans()).toBe(1);
+        service.terminalWorkspaceWorkSettled(new Set([
+          kind === "workspace" ? `workspace:${seed.executionWorkspaceId}` : `issue:${seed.sourceIssueId}`,
+        ]));
+        await service.sweepTerminalWorkspaces();
+        expect(readinessScans()).toBe(2);
+      } finally { scan.mockRestore(); }
+    },
+  );
+
   it("invalidates a candidate backoff after its real PR producer commits", async () => {
     const seed = await seedTerminalWorkspace();
     const service = executionWorkspaceService(db, {

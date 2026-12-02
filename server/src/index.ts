@@ -1406,7 +1406,8 @@ async function startServerWithDatabaseTeardown(
         }
         return result;
       },
-    }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+    }, () => process.env.PAPERCLIP_TERMINAL_WORKSPACE_SWEEP !== "off"
+      && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
     await terminalWorkspaceWorker.ready;
 
