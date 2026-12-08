@@ -32,7 +32,7 @@ import {
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
-import { recordExecutionWait } from "../execution-wait.js";
+import { executionOwnerWaitCondition, recordExecutionWait } from "../execution-wait.js";
 import {
   getNativeReviewAssignment,
   readNativeReviewAssignmentContext,
@@ -197,7 +197,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   filterZombieCoalesceTarget: <T extends { id: string; status: string }>(run: T | null, live: { has(id: string): boolean }) => T | null;
   getSchedulingSuppression: () => Promise<{ suppressed: boolean; reason: "worktree_instance" | "database_restore_in_progress" | "task_drain" | null }>;
   executeRun: (runId: string) => Promise<void>;
-  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; executionOwnerExited?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string, options?: { errorCode?: string }) => Promise<unknown>;
@@ -1818,6 +1818,42 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true }).catch(err => {
         logger.warn({ err, queueId: wake.id }, "failed to promote stranded legacy comments");
+      });
+    }
+
+    // Admission defers a wake, for any agent, while a stopped run's process or
+    // lease still owns the task. That run released the task before the wake
+    // existed, and nothing announces the old process's exit. Release the
+    // task's latest legacy run again for those waits; the release rechecks
+    // the owner under the task lock and promotes only once it is gone.
+    const ownerWaits = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
+      issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'` })
+      .from(agentWakeupRequests)
+      .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`))
+      .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
+      .where(and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        executionOwnerWaitCondition(),
+        isNull(issues.executionRunId),
+        notInArray(issues.status, ["done", "cancelled"]),
+        cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
+      .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+    if (ownerWaits.length) {
+      // Rotate the bounded scan so waits behind a live owner cannot starve others.
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
+        inArray(agentWakeupRequests.id, ownerWaits.map(wait => wait.id)),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      ));
+    }
+    const ownerWaitIssues = new Map(ownerWaits.map(wait => [`${wait.companyId}:${wait.issueId}`, wait]));
+    for (const { companyId, issueId } of ownerWaitIssues.values()) {
+      const [owner] = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
+        or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (!owner || !isHeartbeatRunTerminalStatus(owner.status)) continue;
+      await releaseIssueExecutionAndPromote(owner, { suppressImmediateRecovery: true, executionOwnerExited: true }).catch(err => {
+        logger.warn({ err, runId: owner.id, issueId }, "failed to promote wakes deferred behind an exited execution owner");
       });
     }
 

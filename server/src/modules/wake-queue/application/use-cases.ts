@@ -125,6 +125,12 @@ export type ReleaseIssueExecutionInput = {
   runId: string;
   now: Date;
   suppressImmediateRecovery?: boolean;
+  /**
+   * The run's process or lease outlived its release, and admission deferred
+   * new wakes behind it. Revisit only those wakes: the run's own Stop decision
+   * predates them, so it does not apply to them.
+   */
+  executionOwnerExited?: boolean;
 };
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
@@ -986,7 +992,7 @@ export function createReleaseIssueExecution(deps: {
     input: ReleaseIssueExecutionInput,
   ): Promise<{ outcome: ReleaseOutcome; postCommitEffects: PostCommitEffect[] }> {
     const result = await deps.issueLock.withIssueExecutionLock(
-      { companyId: input.companyId, runId: input.runId, now: input.now },
+      { companyId: input.companyId, runId: input.runId, now: input.now, executionOwnerExited: input.executionOwnerExited },
       (locked, ports) => runReleaseDrain(locked, ports, input),
     );
 
