@@ -4,6 +4,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActi
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { runProcessGroupAlive } from "./run-process-group.js";
 
 // These adapters accept a conversation turn. Retrying a process or webhook can
 // replay the action itself, so those adapters retain their recovery contract.
@@ -144,13 +145,17 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       if (leases.every(lease => lease.provider !== "local")) continue;
     }
     let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
+    let pidRecycled = false;
     if (pidAlive && run.processStartedAt) {
       // A recycled PID cannot keep an old task blocked. An unreadable identity
       // stays conservative; the original process may still own execution.
       const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
+      pidRecycled = observed !== null && new Date(observed).getTime() !== run.processStartedAt.getTime();
+      if (pidRecycled) pidAlive = false;
     }
-    const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
+    // The OS reuses a PID only once no process group carries it, so a group
+    // named after a recycled leader is a newer, unrelated group.
+    const groupAlive = !(pidRecycled && run.processGroupId === run.processPid) && await runProcessGroupAlive(run);
     if (pidAlive || groupAlive || leaseHeld) {
       return {
         runId: run.id,
