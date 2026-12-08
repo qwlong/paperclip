@@ -168,6 +168,31 @@ suite("deferred wakes after the previous execution owner exits", () => {
   );
 
   it(
+    "promotes the wake when a run that never started was cancelled after the owner",
+    async () => {
+      const f = await seedStoppedOwner({ reassign: true });
+      const wakeId = await wakeNewAssignee(f);
+      // A queued run that another reassignment cancelled before dispatch. Its
+      // outcome is unproven, so on its own it holds the queue for reconciliation.
+      await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.ownerAgentId, status: "cancelled", invocationSource: "assignment",
+        runtimeMode: "legacy", errorCode: "issue_assignee_changed", contextSnapshot: { issueId: f.issueId },
+        resultJson: { stopReason: "issue_assignee_changed" }, createdAt: new Date(Date.now() + 1_000),
+        runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      });
+
+      await stopProcess(f.child);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      await f.heartbeat.resumeQueuedRuns();
+
+      const wake = await readWake(wakeId);
+      expect(wake.status).not.toBe("deferred_issue_execution");
+      expect(await runsFor(f.companyId, f.nextAgentId)).toEqual([expect.objectContaining({ id: wake.runId })]);
+    },
+    30_000,
+  );
+
+  it(
     "keeps the new assignee deferred while the reassigned run's process is alive",
     async () => {
       const f = await seedStoppedOwner({ reassign: true });
