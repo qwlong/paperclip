@@ -4,7 +4,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
+  issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -188,6 +189,50 @@ suite("deferred wakes after the previous execution owner exits", () => {
       const wake = await readWake(wakeId);
       expect(wake.status).not.toBe("deferred_issue_execution");
       expect(await runsFor(f.companyId, f.nextAgentId)).toEqual([expect.objectContaining({ id: wake.runId })]);
+    },
+    30_000,
+  );
+
+  it(
+    "promotes the wake when no run on the task ever started",
+    async () => {
+      const f = await seedStoppedOwner({ reassign: true });
+      const wakeId = await wakeNewAssignee(f);
+      await stopProcess(f.child);
+      // The owner becomes a queued run that the reassignment cancelled before
+      // dispatch: the task has no run that ever started.
+      await db.update(heartbeatRuns).set({ startedAt: null, runtimeModeResolvedAt: null, processPid: null,
+        errorCode: "issue_assignee_changed", resultJson: { stopReason: "issue_assignee_changed" } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        sql`${heartbeatRuns.startedAt} is not null`))).toHaveLength(0);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+
+      await f.heartbeat.resumeQueuedRuns();
+
+      const wake = await readWake(wakeId);
+      expect(wake.status).not.toBe("deferred_issue_execution");
+      expect(await runsFor(f.companyId, f.nextAgentId)).toEqual([expect.objectContaining({ id: wake.runId })]);
+    },
+    30_000,
+  );
+
+  it(
+    "keeps the new assignee deferred while a reconciliation hold is open after the owner exits",
+    async () => {
+      const f = await seedStoppedOwner({ reassign: true });
+      const wakeId = await wakeNewAssignee(f);
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", ownerType: "board", cause: "uncertain_provider_action", status: "active",
+        fingerprint: randomUUID(), evidence: {}, nextAction: "Confirm what the stopped run did." });
+      await stopProcess(f.child);
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ cause: "uncertain_provider_action" });
+
+      await f.heartbeat.resumeQueuedRuns();
+      await f.heartbeat.resumeQueuedRuns();
+
+      expect(await readWake(wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(await runsFor(f.companyId, f.nextAgentId)).toHaveLength(0);
     },
     30_000,
   );
