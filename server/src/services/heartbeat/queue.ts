@@ -59,7 +59,6 @@ import {
   gt,
   gte,
   inArray,
-  isNotNull,
   isNull,
   lt,
   lte,
@@ -1848,13 +1847,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const ownerWaitIssues = new Map(ownerWaits.map(wait => [`${wait.companyId}:${wait.issueId}`, wait]));
     for (const { companyId, issueId } of ownerWaitIssues.values()) {
-      // Only a run that started can have owned execution. A queued run
-      // cancelled before dispatch has an unproven outcome and would hold the
-      // release for reconciliation instead of promoting.
       const [owner] = await db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
         or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-        isNotNull(heartbeatRuns.startedAt),
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
       if (!owner || !isHeartbeatRunTerminalStatus(owner.status)) continue;
       await releaseIssueExecutionAndPromote(owner, { suppressImmediateRecovery: true, executionOwnerExited: true }).catch(err => {
