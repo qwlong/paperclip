@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { deliverExecutionStatuses } from "./execution-status-delivery.js";
+import { readProcessStartedAt } from "./hot-restart.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -59,6 +61,47 @@ describePostgres("execution identity query contracts", () => {
     expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: legacy.id });
     await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, legacy.id));
     expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+  describe("a process group named after a recycled leader PID", () => {
+    let leader: ChildProcess;
+    let leaderStartedAt: string;
+    beforeAll(async () => {
+      leader = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+      const observed = await readProcessStartedAt(leader.pid!);
+      if (!observed) throw new Error("fixture precondition: leader start time must be readable");
+      leaderStartedAt = observed;
+    });
+    afterAll(() => { leader?.kill(); });
+    async function groupRun(f: Awaited<ReturnType<typeof fixture>>, startedAt: Date | null, groupId: number, finishedAt: Date | null = null) {
+      const row = await run(f, { issueId: f.issueId }, null, leader.pid!);
+      await db.update(heartbeatRuns).set({ processStartedAt: startedAt, processGroupId: groupId, finishedAt }).where(eq(heartbeatRuns.id, row.id));
+      return row;
+    }
+    it("does not keep the task owned by a group whose members all started long after the run finished", async () => {
+      const f = await fixture();
+      const owner = await groupRun(f, null, leader.pid!, new Date(new Date(leaderStartedAt).getTime() - 24 * 3_600_000));
+      await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, owner.id));
+      expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toBeNull();
+    });
+    it("does not keep the task owned once the leader PID belongs to a newer process", async () => {
+      const f = await fixture();
+      await groupRun(f, new Date(new Date(leaderStartedAt).getTime() - 3_600_000), leader.pid!);
+      expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toBeNull();
+    });
+    it("keeps the task owned by a live group after its leader PID is gone", async () => {
+      const f = await fixture();
+      const owner = await groupRun(f, null, leader.pid!);
+      await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, owner.id));
+      expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: owner.id, cause: "execution_owner_active" });
+    });
+    it.each([
+      ["the leader is the original process", () => new Date(leaderStartedAt)],
+      ["the original start time is unknown", () => null],
+    ])("keeps the task owned when %s", async (_label, startedAt) => {
+      const f = await fixture();
+      const owner = await groupRun(f, startedAt(), leader.pid!);
+      expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: owner.id, cause: "execution_owner_active" });
+    });
   });
   it("delivers canonical same-company task IDs and keeps malformed IDs private", async () => {
     const f = await fixture(), foreign = await fixture();
