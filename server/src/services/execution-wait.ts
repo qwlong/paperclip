@@ -4,6 +4,13 @@ import { agentWakeupRequests, type Db } from "@paperclipai/db";
 
 type WakeRequest = typeof agentWakeupRequests.$inferInsert;
 
+/** A deferred wake held only because a stopped run's process or lease still
+ * owned the task. Only that hold carries no recovery action; it clears when
+ * the old owner exits, which no event announces. */
+export function executionOwnerWaitCondition() {
+  return sql`${agentWakeupRequests.payload}->'executionWait'->'recoveryActionId' = 'null'::jsonb`;
+}
+
 /**
  * Record a known gate without inventing an execution attempt. The caller holds
  * the company-scoped issue row lock. Only replaceable automatic signals may
