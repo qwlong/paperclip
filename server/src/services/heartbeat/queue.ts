@@ -142,7 +142,7 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { allowsIssueInteractionWake } from "../../modules/run-dispatch/index.js";
+import { allowsIssueInteractionWake, isNamedUnblocker } from "../../modules/run-dispatch/index.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
   evaluateAgentInvokability,
@@ -1090,7 +1090,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         !allowsIssueInteractionWake(
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-        )
+        ) &&
+        !(await isNamedUnblockerOfIssue(run.companyId, issueId, run.agentId))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -1688,6 +1689,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ),
           );
       }
+    });
+  }
+
+  async function isNamedUnblockerOfIssue(companyId: string, issueId: string, agentId: string) {
+    const issue = await db
+      .select({
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        unblockDescriptor: issues.unblockDescriptor,
+      })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+      .then((rows) => rows[0] ?? null);
+    return issue !== null && isNamedUnblocker({
+      agentId,
+      issueStatus: issue.status,
+      issueAssigneeAgentId: issue.assigneeAgentId,
+      unblockDescriptor: issue.unblockDescriptor,
     });
   }
 
@@ -2933,6 +2952,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
               executionRunId: issues.executionRunId,
               executionAgentNameKey: issues.executionAgentNameKey,
+              unblockDescriptor: issues.unblockDescriptor,
               createdAt: issues.createdAt,
             })
             .from(issues)
@@ -3493,13 +3513,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
           // bounded interaction mode so the assignee can answer or triage.
+          // So is the agent the blocked issue names to unblock it: the
+          // blockers-resolved wake only reaches the assignee.
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            allowsIssueInteractionWake(
+            (allowsIssueInteractionWake(
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-            );
+            ) ||
+              isNamedUnblocker({
+                agentId,
+                issueStatus: issue.status,
+                issueAssigneeAgentId: issue.assigneeAgentId,
+                unblockDescriptor: issue.unblockDescriptor,
+              }));
 
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;

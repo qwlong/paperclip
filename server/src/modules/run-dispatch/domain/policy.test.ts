@@ -569,3 +569,42 @@ describe("AI subscription wait ownership", () => {
       .toMatchObject({ stale: true, errorCode: "issue_execution_lock_changed" });
   });
 });
+
+describe("named unblocker of a dependency-blocked issue", () => {
+  const BLOCKED = { unresolvedBlockerIssueIds: ["blocker-1"], unresolvedBlockerCount: 1 };
+
+  it.each([
+    ["another agent owns the issue", "agent-2"],
+    ["the issue has no assignee", null],
+  ])("starts its queued run when %s", (_name, assignee) => {
+    const facts: QueuedRunFacts = { ...baseStalenessFacts(), issueStatus: "blocked", issueAssigneeAgentId: assignee };
+    expect(decideQueuedRunStaleness(facts, NOW)).toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    expect(decideQueuedRunStaleness({ ...facts, isNamedUnblocker: true }, NOW)).toEqual({ stale: false });
+  });
+
+  it.each([
+    ["another agent owns the issue", "agent-2"],
+    ["the issue has no assignee", null],
+  ])("promotes its scheduled retry while blockers are unresolved when %s", (_name, assignee) => {
+    const facts: ScheduledRetryFacts = {
+      ...baseGateFacts(), issueStatus: "blocked", issueAssigneeAgentId: assignee, dependenciesBlocked: BLOCKED,
+    };
+    expect(decideScheduledRetryGate(facts, NOW)).toMatchObject({ allowed: false, errorCode: "issue_reassigned" });
+    expect(decideScheduledRetryGate({ ...facts, isNamedUnblocker: true }, NOW)).toEqual({ allowed: true });
+  });
+
+  it("still holds the assignee's scheduled retry until blockers resolve", () => {
+    const facts: ScheduledRetryFacts = { ...baseGateFacts(), issueStatus: "blocked", dependenciesBlocked: BLOCKED };
+    expect(facts.issueAssigneeAgentId).toBe(facts.runAgentId);
+    expect(decideScheduledRetryGate(facts, NOW))
+      .toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
+  });
+
+  it("still lets a pause hold stop it", () => {
+    const facts: ScheduledRetryFacts = {
+      ...baseGateFacts(), issueStatus: "blocked", issueAssigneeAgentId: "agent-2", dependenciesBlocked: BLOCKED,
+      isNamedUnblocker: true, activePauseHold: { holdId: "hold-1", rootIssueId: "root-1" },
+    };
+    expect(decideScheduledRetryGate(facts, NOW)).toMatchObject({ allowed: false, errorCode: "issue_paused" });
+  });
+});

@@ -1869,4 +1869,165 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       },
     });
   });
+
+  describe("named unblocker of a dependency-blocked issue", () => {
+    async function seedNamedUnblockerIssue(input: { assigned: boolean }) {
+      const companyId = randomUUID();
+      const assigneeId = randomUUID();
+      const unblockerId = randomUUID();
+      const bystanderId = randomUUID();
+      const blockerId = randomUUID();
+      const blockedIssueId = randomUUID();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Paperclip",
+        issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+        defaultResponsibleUserId: "responsible-user",
+      });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+      await db.insert(agents).values([
+        ["Implementer", assigneeId],
+        ["Approver", unblockerId],
+        ["Bystander", bystanderId],
+      ].map(([name, id]) => ({
+        id,
+        companyId,
+        name,
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 2 } },
+        permissions: {},
+      })));
+      await db.insert(issues).values([
+        {
+          id: blockerId,
+          companyId,
+          title: "Review waiting on the approver",
+          status: "in_progress",
+          priority: "high",
+          responsibleUserId: "responsible-user",
+        },
+        {
+          id: blockedIssueId,
+          companyId,
+          title: "Release waiting on approval",
+          status: "blocked",
+          priority: "high",
+          assigneeAgentId: input.assigned ? assigneeId : null,
+          unblockDescriptor: { owner: { agentId: unblockerId }, action: "Approve or return the release." },
+          blockedTransitionAt: new Date(),
+          responsibleUserId: "responsible-user",
+        },
+      ]);
+      await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedIssueId, type: "blocks" });
+      return { companyId, assigneeId, unblockerId, bystanderId, blockerId, blockedIssueId };
+    }
+
+    async function runStatus(runId: string) {
+      return db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
+    }
+
+    async function latestWake(agentId: string, issueId: string) {
+      return db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason })
+        .from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`))
+        .orderBy(sql`${agentWakeupRequests.requestedAt} desc`)
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+    }
+
+    it.each([
+      ["another agent owns the issue", true],
+      ["the issue has no assignee", false],
+    ])("wakes the named unblocker while blockers are unresolved when %s, and keeps everyone else waiting", async (_name, assigned) => {
+      const fx = await seedNamedUnblockerIssue({ assigned });
+      const readiness = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, fx.blockerId));
+      expect(readiness[0]?.status).toBe("in_progress");
+
+      const unblockerWake = await heartbeat.wakeup(fx.unblockerId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_unblock_requested",
+        idempotencyKey: `issue-unblock:${fx.blockedIssueId}:test`,
+        payload: { issueId: fx.blockedIssueId, action: "Approve or return the release." },
+        contextSnapshot: { wakeReason: "issue_unblock_requested", issueId: fx.blockedIssueId, taskId: fx.blockedIssueId },
+      });
+      expect(unblockerWake).not.toBeNull();
+      await waitForCondition(async () => (await runStatus(unblockerWake!.id))?.status === "succeeded", 10_000);
+      const unblockerRun = await runStatus(unblockerWake!.id);
+      expect(unblockerRun?.status).toBe("succeeded");
+      expect(unblockerRun?.contextSnapshot).toMatchObject({
+        dependencyBlockedInteraction: true,
+        unresolvedBlockerIssueIds: [fx.blockerId],
+      });
+
+      const bystanderWake = await heartbeat.wakeup(fx.bystanderId, {
+        source: "on_demand",
+        triggerDetail: "manual",
+        reason: "manual",
+        payload: { issueId: fx.blockedIssueId },
+        contextSnapshot: { issueId: fx.blockedIssueId },
+        requestedByActorType: "user",
+        requestedByActorId: "responsible-user",
+      });
+      expect(bystanderWake).toBeNull();
+      expect(await latestWake(fx.bystanderId, fx.blockedIssueId))
+        .toMatchObject({ status: "skipped", reason: "issue_dependencies_blocked" });
+
+      if (assigned) {
+        const assigneeWake = await heartbeat.wakeup(fx.assigneeId, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: { issueId: fx.blockedIssueId },
+          contextSnapshot: { issueId: fx.blockedIssueId, wakeReason: "issue_assigned" },
+        });
+        expect(assigneeWake).toBeNull();
+        expect(await latestWake(fx.assigneeId, fx.blockedIssueId))
+          .toMatchObject({ status: "skipped", reason: "issue_dependencies_blocked" });
+      }
+    });
+
+    it.each([
+      ["another agent owns the issue", true],
+      ["the issue has no assignee", false],
+    ])("starts a queued run of the agent the issue names at claim time, and cancels one it no longer names, when %s", async (_name, assigned) => {
+      const fx = await seedNamedUnblockerIssue({ assigned });
+      const renamed = await seedNamedUnblockerIssue({ assigned });
+      await db.update(issues)
+        .set({ unblockDescriptor: { owner: { agentId: renamed.bystanderId }, action: "Someone else decides now." } })
+        .where(eq(issues.id, renamed.blockedIssueId));
+
+      async function queueRun(companyId: string, agentId: string, issueId: string) {
+        const wakeupRequestId = randomUUID();
+        const runId = randomUUID();
+        await db.insert(agentWakeupRequests).values({
+          id: wakeupRequestId, companyId, agentId, source: "automation", triggerDetail: "system",
+          reason: "issue_unblock_requested", payload: { issueId }, status: "queued",
+        });
+        await db.insert(heartbeatRuns).values({
+          id: runId, companyId, agentId, invocationSource: "automation", triggerDetail: "system",
+          status: "queued", wakeupRequestId,
+          contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_unblock_requested" },
+        });
+        await db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, wakeupRequestId));
+        return runId;
+      }
+      const namedRunId = await queueRun(fx.companyId, fx.unblockerId, fx.blockedIssueId);
+      const formerRunId = await queueRun(renamed.companyId, renamed.unblockerId, renamed.blockedIssueId);
+
+      await heartbeat.resumeQueuedRuns();
+      await waitForCondition(async () => {
+        const [named, former] = await Promise.all([runStatus(namedRunId), runStatus(formerRunId)]);
+        return named?.status === "succeeded" && former?.status === "cancelled";
+      }, 10_000);
+
+      expect(await runStatus(namedRunId)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect(await runStatus(formerRunId)).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked" });
+    });
+  });
 });

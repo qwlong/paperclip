@@ -97,6 +97,8 @@ export type ScheduledRetryFacts = {
   issueCheckoutRunId?: string | null;
 
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** The blocked issue names this run's agent to unblock it (see isNamedUnblocker). */
+  isNamedUnblocker?: boolean;
   reviewParticipant: ReviewParticipantFacts;
   activePauseHold: PauseHoldFacts | null;
   dependenciesBlocked: DependencyBlockFacts | null;
@@ -152,6 +154,8 @@ export type QueuedRunFacts = {
   isPendingInteractionAddressee?: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
+  /** The blocked issue names this run's agent to unblock it (see isNamedUnblocker). */
+  isNamedUnblocker?: boolean;
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
@@ -177,6 +181,7 @@ type OwnershipFacts = {
   isPendingInteractionAddressee?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
+  isNamedUnblocker?: boolean;
 };
 
 type OwnershipOutcome = "current_owner" | "reassigned";
@@ -193,6 +198,7 @@ function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.isPendingInteractionAddressee) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
   if (facts.isAuthorizedSourceScopedRecovery) return "current_owner";
+  if (facts.isNamedUnblocker) return "current_owner";
   return "reassigned";
 }
 
@@ -347,6 +353,7 @@ export function decideScheduledRetryGate(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
+    isNamedUnblocker: facts.isNamedUnblocker,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.hasParticipant &&
@@ -468,7 +475,7 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.dependenciesBlocked) {
+  if (facts.dependenciesBlocked && !facts.isNamedUnblocker) {
     return {
       allowed: false,
       reason: "Scheduled retry suppressed because issue dependencies are still blocked",
@@ -584,6 +591,7 @@ export function decideQueuedRunStaleness(
       facts.reviewParticipant.participantIsAgent &&
       facts.reviewParticipant.participantAgentId === facts.runAgentId,
     isAuthorizedSourceScopedRecovery: facts.isAuthorizedSourceScopedRecovery,
+    isNamedUnblocker: facts.isNamedUnblocker,
   });
   if (ownership === "reassigned") {
     return {
