@@ -609,6 +609,47 @@ const support = externalDatabaseUrl
         )[0]?.failureDetail?.successorRunId,
       ).toBe(children[0]!.id);
     });
+    it.each([
+      ["replaces the crashed run of the assignee on a blocked issue it holds", "self", 1],
+      ["does not replace a crashed run of the agent a blocked issue names to unblock it", "other", 0],
+    ] as const)("%s", async (_name, assignee, successors) => {
+      // Safe replacement restores the assignee's execution; the unblock
+      // request's run is never the assignee's, so it gets no replacement and
+      // the run-dispatch gates never see one for it.
+      const source = await seed(2);
+      const assigneeId = assignee === "self" ? source.agentId : randomUUID();
+      if (assignee === "other") {
+        await db.insert(agents).values({
+          id: assigneeId, companyId: source.companyId, name: "Implementer", role: "engineer", adapterType: "paperclip_runner",
+        });
+      }
+      const blockedTransitionAt = new Date();
+      const projected = await issueService(db).update(source.issueId, { status: "blocked" });
+      await db.update(issues).set({
+        assigneeAgentId: assigneeId,
+        unblockDescriptor: { owner: { agentId: source.agentId }, action: "Approve the release" },
+        blockedTransitionAt,
+      }).where(eq(issues.id, source.issueId));
+      await db.insert(issueRecoveryActions).values({
+        companyId: source.companyId, sourceIssueId: source.issueId,
+        kind: "active_run_watchdog", cause: "native_provider_terminal_failed", fingerprint: source.runId,
+        ownerType: "board", returnOwnerAgentId: source.agentId, status: "resolved", outcome: "blocked",
+        evidence: { runId: source.runId, nativeFailureBlock: { runId: source.runId, statusVersion: projected!.statusVersion } },
+        nextAction: "Verify the stopped execution before restarting.",
+      });
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: {
+          issueId: source.issueId,
+          wakeReason: "issue_unblock_requested",
+          unblockRequest: { issueId: source.issueId, blockedTransitionAt: blockedTransitionAt.toISOString(), action: "Approve the release" },
+        },
+      }).where(eq(heartbeatRuns.id, source.runId));
+
+      await reconcileSafeNativeReplacements(db, new Date());
+
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, source.runId)))
+        .toHaveLength(successors);
+    });
     it("retries status publication after a crash without dispatching provider work", async () => {
       await deliverExecutionStatuses(db);
       const source = await seed();

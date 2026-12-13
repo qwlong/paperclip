@@ -570,27 +570,40 @@ describe("AI subscription wait ownership", () => {
   });
 });
 
-describe("named unblocker of a dependency-blocked issue", () => {
+describe("run holding the platform's unblock request for a blocked issue", () => {
   const BLOCKED = { unresolvedBlockerIssueIds: ["blocker-1"], unresolvedBlockerCount: 1 };
-
-  it.each([
+  const NOT_ASSIGNEE = [
     ["another agent owns the issue", "agent-2"],
     ["the issue has no assignee", null],
-  ])("starts its queued run when %s", (_name, assignee) => {
+  ] as const;
+
+  it.each(NOT_ASSIGNEE)("starts its queued run, and the named agent's other runs stay reassigned, when %s", (_name, assignee) => {
     const facts: QueuedRunFacts = { ...baseStalenessFacts(), issueStatus: "blocked", issueAssigneeAgentId: assignee };
     expect(decideQueuedRunStaleness(facts, NOW)).toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
-    expect(decideQueuedRunStaleness({ ...facts, isNamedUnblocker: true }, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...facts, holdsUnblockRequest: false }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    expect(decideQueuedRunStaleness({ ...facts, holdsUnblockRequest: true }, NOW)).toEqual({ stale: false });
   });
 
-  it.each([
-    ["another agent owns the issue", "agent-2"],
-    ["the issue has no assignee", null],
-  ])("promotes its scheduled retry while blockers are unresolved when %s", (_name, assignee) => {
+  it.each(NOT_ASSIGNEE)("promotes its scheduled retry while blockers are unresolved when %s", (_name, assignee) => {
     const facts: ScheduledRetryFacts = {
       ...baseGateFacts(), issueStatus: "blocked", issueAssigneeAgentId: assignee, dependenciesBlocked: BLOCKED,
     };
     expect(decideScheduledRetryGate(facts, NOW)).toMatchObject({ allowed: false, errorCode: "issue_reassigned" });
-    expect(decideScheduledRetryGate({ ...facts, isNamedUnblocker: true }, NOW)).toEqual({ allowed: true });
+    expect(decideScheduledRetryGate({ ...facts, holdsUnblockRequest: true }, NOW)).toEqual({ allowed: true });
+  });
+
+  it("gets no exemption from the safe-replacement checks, which only the assignee's runs reach", () => {
+    const replacement = {
+      retryReasonKind: "native_safe_replacement" as const, issueStatus: "blocked",
+      issueAssigneeAgentId: "agent-2", issueExecutionRunId: null, holdsUnblockRequest: true,
+    };
+    expect(decideScheduledRetryGate({ ...baseGateFacts(), ...replacement }, NOW))
+      .toMatchObject({ allowed: false, errorCode: "issue_blocked" });
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), ...replacement, dependenciesBlocked: BLOCKED }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_dependencies_blocked" });
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), ...replacement }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_blocked" });
   });
 
   it("still holds the assignee's scheduled retry until blockers resolve", () => {
@@ -603,7 +616,7 @@ describe("named unblocker of a dependency-blocked issue", () => {
   it("still lets a pause hold stop it", () => {
     const facts: ScheduledRetryFacts = {
       ...baseGateFacts(), issueStatus: "blocked", issueAssigneeAgentId: "agent-2", dependenciesBlocked: BLOCKED,
-      isNamedUnblocker: true, activePauseHold: { holdId: "hold-1", rootIssueId: "root-1" },
+      holdsUnblockRequest: true, activePauseHold: { holdId: "hold-1", rootIssueId: "root-1" },
     };
     expect(decideScheduledRetryGate(facts, NOW)).toMatchObject({ allowed: false, errorCode: "issue_paused" });
   });

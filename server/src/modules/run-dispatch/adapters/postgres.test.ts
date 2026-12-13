@@ -573,6 +573,31 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       });
     });
 
+    it("promotes the retry of a run holding the platform's unblock request while dependencies are unresolved", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      const blockerId = randomUUID();
+      const blockedTransitionAt = new Date();
+      await seedIssue({ companyId, issueId, status: "blocked" });
+      await db.update(issues).set({
+        unblockDescriptor: { owner: { agentId }, action: "Approve the release" },
+        blockedTransitionAt,
+      }).where(eq(issues.id, issueId));
+      await seedIssue({ companyId, issueId: blockerId, status: "todo" });
+      await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const now = new Date();
+      const scope = { issueId, blockedTransitionAt: blockedTransitionAt.toISOString(), action: "Approve the release" };
+      const heldRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId, unblockRequest: scope } });
+      const unscopedRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId } });
+
+      expect(await adapter.evaluateScheduledRetryGate({ runId: heldRunId, companyId, retryReasonOverride: "other", now }))
+        .toEqual({ allowed: true });
+      expect(await adapter.evaluateScheduledRetryGate({ runId: unscopedRunId, companyId, retryReasonOverride: "other", now }))
+        .toMatchObject({ allowed: false });
+    });
+
     it("maps a changed review participant into a blocked scheduled-retry gate decision", async () => {
       const { companyId, agentId } = await seedCompanyAndAgent();
       const reviewerAgentId = randomUUID();

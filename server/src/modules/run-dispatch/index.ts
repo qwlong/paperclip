@@ -24,7 +24,7 @@ export {
   allowsIssueInteractionWake,
   isResolvedInteractionContinuationWakeContext,
 } from "./domain/wake-context.js";
-export { isNamedUnblocker } from "./domain/named-unblocker.js";
+export { admitUnblockRequest, holdsUnblockRequest, type UnblockRequestScope } from "./domain/unblock-request.js";
 export type {
   RetryReasonKind,
   BudgetBlockFacts,

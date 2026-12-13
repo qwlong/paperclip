@@ -792,6 +792,8 @@ type PaperclipWakePayload = {
   // Technical English with brief decision context.
   simplifiedEnglishInteractions: boolean;
   dependencyBlockedInteraction: boolean;
+  /** The platform asked this agent to unblock the issue; set only by the server at enqueue. */
+  unblockRequest: { action: string } | null;
   treeHoldInteraction: boolean;
   activeTreeHold: PaperclipWakeTreeHoldSummary | null;
   unresolvedBlockerIssueIds: string[];
@@ -1856,6 +1858,7 @@ export function normalizePaperclipWakePayload(
       payload.dependencyBlockedInteraction,
       false,
     ),
+    unblockRequest: normalizeUnblockRequest(payload.unblockRequest),
     treeHoldInteraction: asBoolean(payload.treeHoldInteraction, false),
     activeTreeHold,
     unresolvedBlockerIssueIds,
@@ -1936,6 +1939,11 @@ export function paperclipWakeCommentsArePromptOwned(value: unknown): boolean {
   const turn = parseObject(context.paperclipTurnContext);
   const events = parseObject(turn.events);
   return turn.version === 1 && events.owner === "wake_prompt";
+}
+
+function normalizeUnblockRequest(value: unknown): { action: string } | null {
+  const action = parseObject(value).action;
+  return typeof action === "string" ? { action } : null;
 }
 
 export function isPaperclipRecoveryWakePayload(value: unknown): boolean {
@@ -2645,6 +2653,13 @@ function renderPaperclipWakePromptBody(
   if (normalized.simplifiedEnglishInteractions) {
     lines.push(
       "- interaction language (experimental): write every user interaction you post (request_confirmation, ask_user_questions, suggest_tasks, checkbox prompts and options, and any other content rendered inside an interaction block) in ASD-STE100 Simplified Technical English. In each interaction, briefly tell the user what information they need to make the decision and what happens for each choice. This applies only to interaction content — write your thinking, comments, documents, and other responses in your usual style.",
+    );
+  }
+  if (normalized.unblockRequest) {
+    lines.push("- unblock request: this blocked issue names you to unblock it");
+    lines.push(`- requested unblock action: ${normalized.unblockRequest.action}`);
+    lines.push(
+      "- execution scope: do the requested unblock action; the issue's own deliverable stays with its assignee",
     );
   }
   if (normalized.dependencyBlockedInteraction) {

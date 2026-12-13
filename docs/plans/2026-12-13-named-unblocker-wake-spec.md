@@ -55,53 +55,73 @@ completed 的唤醒。
   记成送达,永远不会再发。第 7 条和 PHY-456 就是这一类。它也正是 MEM-3450 这种死锁的形状:
   blocker 在等一个非 assignee 出手,而这个人只有平台点名才能被叫醒。
 
-## 2. 不变量
+## 2. 不变量(v2,PR #58 review 后重写)
 
-> **依赖未解只推迟「依赖解除后平台会重新叫醒的人」(当前 assignee)的唤醒;单子点名的解阻人,
-> 在依赖未解期间也必须叫得醒、跑得起来。**
+> **依赖未解只推迟「依赖解除后平台会重新叫醒的人」(当前 assignee)的唤醒。平台在单子进入 blocked
+> 时发给点名解阻人的那一次解阻请求(及它的崩溃重试),在这一段 blocked 期间必须能入队、认领、跑起来,
+> 而且只按解阻任务的范围跑;除此之外,非 assignee 的任何唤醒(定时、按需、人工)待遇不变。**
+
+v1 的错:只要 descriptor 点了某个 agent 的名,就让它**任何来源**的唤醒穿过依赖、归属、定时重试三道闸。
+descriptor 的 owner 任何能改单的 agent 都能指向自己(只校验「点的是自己」,不要求 `tasks:assign`),
+等于给了无指派权的 agent 一张常驻通行证,也让旧的定时 / 按需排队 run 和 assignee 并跑。
+v2 把例外绑在「平台自己发出的那一次解阻请求」上,并钉在当前这一段 blocked(`blocked_transition_at`)。
 
 ## 3. 破坏路径(触发方式 × 时机)
 
-| # | 路径 | 现状 | 期望 |
+| # | 路径 | v1 前 | 期望 |
 |---|---|---|---|
-| P1 | 入队:unblock owner ≠ assignee,依赖未解 | skipped / issue_dependencies_blocked | 放行,带 `dependencyBlockedInteraction` 上下文 |
-| P2 | 入队:unblock owner,单无 assignee,依赖未解 | skipped | 放行 |
-| P3 | 认领:已排队的 unblock owner 运行,依赖未解(入队后才加的 blocker、或入队放行后立即认领) | cancelled / issue_dependencies_blocked | 放行 |
-| P4 | 认领:unblock owner ≠ assignee 的 ownership 检查 | cancelled / issue_assignee_changed | 放行 |
-| P5 | 到期重试:unblock owner 的 scheduled retry,依赖未解 / 非 assignee | 被抑制 | 放行 |
-| P6 | 认领前 descriptor 改成别人、或单离开 blocked(descriptor 被清空) | — | 按认领时的当前行判,不再算点名 → 照旧取消 |
+| P1 | 入队:平台解阻请求,owner ≠ assignee,依赖未解 | skipped / issue_dependencies_blocked | 放行;上下文带 `unblockRequest`(解阻范围),**不**带 `dependencyBlockedInteraction` |
+| P2 | 入队:同上,单无 assignee | skipped | 放行 |
+| P3 | 认领:持有解阻请求的排队 run,依赖未解 | cancelled / issue_dependencies_blocked | 放行 |
+| P4 | 认领:持有解阻请求的 run,owner ≠ assignee 的归属检查(有无依赖都一样) | cancelled / issue_assignee_changed | 放行 |
+| P5 | 到期重试:解阻请求 run 的普通重试,依赖未解 / 非 assignee | 被抑制 | 放行 |
+| P6 | 解阻请求 run 在原生运行时里崩溃 | — | **明确排除**:原生替换只为 assignee 的 run 创建(`native-safe-replacement.ts` 资格检查 `task.assigneeAgentId !== run.agentId` 即放弃),解阻请求的 run 永远不是 assignee 的,所以不会有替换,policy 里的原生替换检查也不为它豁免;普通(非原生)崩溃重试走 P5 |
+| P7 | 认领前 descriptor 改成别人、单离开 blocked、或离开后再次进入 blocked(新的一段) | — | 不再持有 → 照旧取消 |
 | **必须保持** | | | |
-| K1 | assignee 自己的非交互唤醒(含 assignee 同时是 unblock owner) | skipped | 仍 skipped(blockers_resolved 会补发) |
-| K2 | 既不是 assignee 也不是 unblock owner 的 agent | skipped / 取消 | 不变 |
-| K3 | owner 是 `"board"` 或 `{userId}` | — | 不算任何 agent |
-| K4 | 单状态不是 `blocked`(descriptor 理论上残留) | — | 不算点名 |
-| K5 | descriptor 为 null / 形状不对(jsonb 来自旧数据) | — | 不算点名,不抛错 |
+| K1 | assignee 自己的唤醒(含 assignee 同时是 owner) | skipped | 仍 skipped(blockers_resolved 会补发) |
+| K2 | 被点名者的定时 / 按需 / 人工唤醒,或 agent / 用户经 API 伪造 `source=automation, reason=issue_unblock_requested` | skipped / 取消 | 不变 |
+| K3 | 既不是 assignee 也不是 owner 的 agent | skipped / 取消 | 不变 |
+| K4 | owner 是 `"board"` 或 `{userId}`;descriptor 为空 / 形状不对 | — | 不算任何 agent,不抛错 |
+| K5 | 上下文里有 `unblockRequest` 但不是入队时服务器写的(调用方带进来的) | — | 入队时先删掉再判 |
 
 ## 4. 谁已经知道这件事
 
-- 「谁被点名解阻」:`issues.unblock_descriptor`(当前行)。路由在进出 blocked 时维护它,离开
-  blocked 时清空(`services/issues.ts` 更新逻辑)。
-- 「谁会被补发」:`listWakeableBlockedDependents` 只取 `assigneeAgentId`。
-- 不新增任何状态;不看 wake 的 reason / payload / contextSnapshot,只看当前 issue 行和 run 的 agentId。
+- 「这次唤醒是平台的解阻请求」:只有 `deliverAgentUnblockNotification` 以
+  `source=automation, reason=issue_unblock_requested` 且**不带发起人**发出;对外的
+  `POST /agents/:id/wakeup` 与 `/heartbeat/invoke` 能任填 source / reason,但一律写
+  `requestedByActorType = agent | user`。入队时(服务器内存里的 wake 选项)判一次,把结论冻进 run 的
+  `contextSnapshot.unblockRequest = { issueId, blockedTransitionAt, action }`;重试沿用父 run 的上下文。
+  这和既有的 `dependencyBlockedInteraction` 同一模式:入队时冻结准入范围,认领时再对当前行复核。
+- 「谁被点名、是哪一段 blocked」:`issues.unblock_descriptor` 与 `issues.blocked_transition_at`(当前行)。
+- 「谁会被补发」:`listWakeableBlockedDependents` 只取 assignee。
 
 ## 5. 定层
 
-一个纯函数 `isNamedUnblocker({ agentId, issueStatus, issueAssigneeAgentId, unblockDescriptor })`
-放在 `server/src/modules/run-dispatch/domain/`(三个闸门都已依赖这个模块)。各闸门只做「读当前行 →
-调它」:
+纯函数放 `server/src/modules/run-dispatch/domain/unblock-request.ts`:
 
-1. `services/heartbeat/queue.ts` 入队依赖闸门:放行并写入 bounded-interaction 上下文。
-2. `services/heartbeat/queue.ts` 认领时依赖复查(`claimQueuedRun`)。
-3. `modules/run-dispatch/domain/policy.ts` `decideIssueOwnership`:新增 `isNamedUnblocker` 事实,
-   queued 过期检查与到期重试闸门共用;到期重试的依赖检查同样豁免。
-4. `modules/run-dispatch/adapters/postgres.ts` 两个 facts loader 读 `unblockDescriptor` 并算出该事实。
+- `admitUnblockRequest({ agentId, wake: { source, reason, requestedByActorType }, issue })` → 范围或 null(入队用)。
+- `holdsUnblockRequest({ agentId, scope, issue })` → 该 run 冻结的范围是否仍对应当前行(认领 / 重试用)。
+- 两者共用「当前行是否把这个 agent 点为解阻人」:blocked、非 assignee、owner.agentId 相等、action 是字符串。
+
+接线:
+
+1. `services/heartbeat/queue.ts` 入队:先删调用方带来的 `unblockRequest`,再 `admitUnblockRequest`;
+   准入时写入范围,依赖闸门对它放行(不再借用 `dependencyBlockedInteraction`)。
+2. `services/heartbeat/queue.ts` 认领时依赖复查:`holdsUnblockRequest`。
+3. `modules/run-dispatch/domain/policy.ts`:`holdsUnblockRequest` 事实——归属判定算 current owner;
+   到期重试的依赖检查对它豁免。`native_safe_replacement` 的 blocked / 依赖检查**不**豁免(P6)。
+4. `modules/run-dispatch/adapters/postgres.ts` 两个 loader 读 descriptor 与 `blockedTransitionAt` 算事实。
+5. 提示词:`run-preparation.ts` 把 `unblockRequest.action` 传进 wake payload;
+   `adapter-utils` 渲染「你被点名解阻、要做的动作、本单交付仍归 assignee」,不再出现「回应人类评论」的范围文案。
 
 ## 6. 非目标(以及为什么)
 
 - **恢复 mention 唤醒**:上游刻意删除(两个 agent 同时动一张单、原生 staging 被拒)。工作流应改用
   unblock owner、指派审批子单(David 这次的做法)或 execution-policy review。改 MEM 宪法 §14.1 属授权类,交 David。
-- **人工唤醒非 owner 直接开跑**:同上,与上游 ownership 设计冲突;本 PR 之后,人工路径是把
-  被点名者设为 unblock owner。
+- **人工唤醒非 owner 直接开跑**(17 条中第 16 条):与上游 ownership 设计冲突,本 PR 不放行;
+  人工路径是在单子进入 blocked 时把被点名者写成 unblock owner,由平台发解阻请求。
+- **解阻请求 run 的原生崩溃替换**(P6):原生替换整套是「恢复 assignee 的执行」,扩到非 assignee
+  要动执行锁与 checkout 语义,另开单;这里只保证不给它留一条走不到的豁免。
 - **单已在 blocked 时改 unblock owner 不会重发通知**(只在进入 blocked 时发)、
   **wake 被跳过仍记 `blockedOwnerNotifiedAt`**(上游 `7bd424d50` 加了失败回调,fork 未同步):
   相邻缺口,单独开单。
@@ -112,10 +132,15 @@ completed 的唤醒。
 
 | 输入 | 来源 | 谁能改写 | 用法 |
 |---|---|---|---|
-| `issues.status` | 入队:同一事务读的当前行;认领:认领时重读 | issue 更新路由 | 必须是 `blocked` |
-| `issues.assignee_agent_id` | 同上 | 指派 / 改派 | 等于 run agent 时不算点名 |
-| `issues.unblock_descriptor` | 同上 | 能 PATCH 这张单的人 / agent | owner.agentId 必须等于 run agent |
+| wake 的 `source` / `reason` | 入队时服务器内存里的 wake 选项 | 内部调用方;对外 API 也能任填 | 必须 `automation` + `issue_unblock_requested` |
+| wake 的 `requestedByActorType` | 同上 | 对外 API 固定写 `agent` / `user`,调用方改不了 | 不能是 `agent` / `user` |
+| `contextSnapshot.unblockRequest` | 入队时服务器写;重试复制父 run | 入队前先删掉调用方带来的 | 认领 / 重试时与当前行比对 |
+| `issues.status` | 入队:同一事务读的当前行;认领 / 重试:当时重读 | issue 更新路由 | 必须是 `blocked` |
+| `issues.blocked_transition_at` | 同上 | 进入 blocked 时由路由写 | 必须等于冻结的那一段 |
+| `issues.assignee_agent_id` | 同上 | 指派 / 改派(要 `tasks:assign`) | 等于 run agent 时不算 |
+| `issues.unblock_descriptor` | 同上 | **任何能 PATCH 这张单的人;agent 只能点自己,不要求 `tasks:assign`** | owner.agentId 必须等于 run agent |
 | `heartbeat_runs.agent_id` / 唤醒目标 agentId | 服务器生成 | — | 比对对象 |
-| wake 的 reason / payload / contextSnapshot | **不读** | 调用方 | — |
 
-能写 `unblock_descriptor` 的人本来就能改 assignee,这个例外没有给任何调用方新增能力。
+v1 的说法「能写 descriptor 的人本来就能改 assignee」不成立:agent 只要能改单就能把自己写成
+owner,不需要指派权。v2 下这件事能换来的,最多是**它自己把单子送进 blocked 的那一次**平台通知
+所产生的一次运行(及其崩溃重试),用它自己的权限、按解阻范围跑;它的定时 / 按需 / 人工唤醒仍被三道闸挡住。

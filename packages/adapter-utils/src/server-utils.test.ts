@@ -2816,6 +2816,40 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toContain("PAP-1723 Finish blocker (todo)");
   });
 
+  it("renders the unblock request scope instead of comment-triage scope", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_unblock_requested",
+      issue: {
+        id: "issue-1",
+        identifier: "PAP-3450",
+        title: "Release waiting on approval",
+        status: "blocked",
+      },
+      unblockRequest: { action: "Approve or return PR #1208" },
+      fallbackFetchNeeded: false,
+    });
+
+    expect(prompt).toContain("unblock request: this blocked issue names you to unblock it");
+    expect(prompt).toContain("requested unblock action: Approve or return PR #1208");
+    expect(prompt).toContain("the issue's own deliverable stays with its assignee");
+    expect(prompt).not.toContain("dependency-blocked interaction");
+    expect(prompt).not.toContain("respond or triage the human comment");
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["without an action", {}],
+    ["with a non-string action", { action: 7 }],
+  ])("renders no unblock request scope when the wake's unblock request is %s", (_name, unblockRequest) => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_unblock_requested",
+      issue: { id: "issue-1", identifier: "PAP-3450", title: "Release", status: "blocked" },
+      unblockRequest,
+      fallbackFetchNeeded: false,
+    });
+    expect(prompt).not.toContain("unblock request:");
+  });
+
   it("renders loose review request instructions for execution handoffs", () => {
     const prompt = renderPaperclipWakePrompt({
       reason: "execution_review_requested",

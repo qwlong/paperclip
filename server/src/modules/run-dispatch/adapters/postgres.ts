@@ -39,7 +39,7 @@ import {
 } from "../../../services/issue-continuation-summary.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import { decideQueuedRunStaleness, decideScheduledRetryGate } from "../domain/policy.js";
-import { isNamedUnblocker } from "../domain/named-unblocker.js";
+import { holdsUnblockRequest } from "../domain/unblock-request.js";
 import type {
   QueuedRunFacts,
   ReviewParticipantFacts,
@@ -352,6 +352,7 @@ export function createPostgresRunDispatchAdapter(
         executionState: issues.executionState,
         monitorNextCheckAt: issues.monitorNextCheckAt,
         unblockDescriptor: issues.unblockDescriptor,
+        blockedTransitionAt: issues.blockedTransitionAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
@@ -370,11 +371,10 @@ export function createPostgresRunDispatchAdapter(
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
     facts.issueExecutionRunId = issue.executionRunId;
     facts.issueCheckoutRunId = issue.checkoutRunId;
-    facts.isNamedUnblocker = isNamedUnblocker({
+    facts.holdsUnblockRequest = holdsUnblockRequest({
       agentId: input.agentId,
-      issueStatus: issue.status,
-      issueAssigneeAgentId: issue.assigneeAgentId,
-      unblockDescriptor: issue.unblockDescriptor,
+      scope: input.contextSnapshot.unblockRequest,
+      issue,
     });
     if (input.conversationContinuation) {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
@@ -531,6 +531,7 @@ export function createPostgresRunDispatchAdapter(
         checkoutRunId: issues.checkoutRunId,
         executionState: issues.executionState,
         unblockDescriptor: issues.unblockDescriptor,
+        blockedTransitionAt: issues.blockedTransitionAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
@@ -639,11 +640,10 @@ export function createPostgresRunDispatchAdapter(
       isPendingInteractionAddressee,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
-      isNamedUnblocker: issue !== null && isNamedUnblocker({
+      holdsUnblockRequest: issue !== null && holdsUnblockRequest({
         agentId: input.agentId,
-        issueStatus: issue.status,
-        issueAssigneeAgentId: issue.assigneeAgentId,
-        unblockDescriptor: issue.unblockDescriptor,
+        scope: context.unblockRequest,
+        issue,
       }),
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),

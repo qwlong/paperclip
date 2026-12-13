@@ -142,7 +142,11 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
 } from "../execution-workspace-policy.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { allowsIssueInteractionWake, isNamedUnblocker } from "../../modules/run-dispatch/index.js";
+import {
+  admitUnblockRequest,
+  allowsIssueInteractionWake,
+  holdsUnblockRequest,
+} from "../../modules/run-dispatch/index.js";
 import { withAgentStartLock } from "../agent-start-lock.js";
 import {
   evaluateAgentInvokability,
@@ -1091,7 +1095,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           context,
           ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
         ) &&
-        !(await isNamedUnblockerOfIssue(run.companyId, issueId, run.agentId))
+        !(await runHoldsUnblockRequest(run, issueId, context))
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -1692,21 +1696,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
-  async function isNamedUnblockerOfIssue(companyId: string, issueId: string, agentId: string) {
+  async function runHoldsUnblockRequest(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string,
+    context: Record<string, unknown>,
+  ) {
     const issue = await db
       .select({
+        id: issues.id,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         unblockDescriptor: issues.unblockDescriptor,
+        blockedTransitionAt: issues.blockedTransitionAt,
       })
       .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
       .then((rows) => rows[0] ?? null);
-    return issue !== null && isNamedUnblocker({
-      agentId,
-      issueStatus: issue.status,
-      issueAssigneeAgentId: issue.assigneeAgentId,
-      unblockDescriptor: issue.unblockDescriptor,
+    return issue !== null && holdsUnblockRequest({
+      agentId: run.agentId,
+      scope: context.unblockRequest,
+      issue,
     });
   }
 
@@ -2953,6 +2962,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               executionRunId: issues.executionRunId,
               executionAgentNameKey: issues.executionAgentNameKey,
               unblockDescriptor: issues.unblockDescriptor,
+              blockedTransitionAt: issues.blockedTransitionAt,
               createdAt: issues.createdAt,
             })
             .from(issues)
@@ -3513,21 +3523,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
           // bounded interaction mode so the assignee can answer or triage.
-          // So is the agent the blocked issue names to unblock it: the
-          // blockers-resolved wake only reaches the assignee.
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            (allowsIssueInteractionWake(
+            allowsIssueInteractionWake(
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-            ) ||
-              isNamedUnblocker({
-                agentId,
-                issueStatus: issue.status,
-                issueAssigneeAgentId: issue.assigneeAgentId,
-                unblockDescriptor: issue.unblockDescriptor,
-              }));
+            );
+          // So is the platform's unblock request to the agent the issue
+          // names: blockers-resolved wakes only reach the assignee.
+          delete enrichedContextSnapshot.unblockRequest;
+          const unblockRequest = admitUnblockRequest({
+            agentId,
+            wake: { source, reason, requestedByActorType: opts.requestedByActorType },
+            issue,
+          });
+          if (unblockRequest) enrichedContextSnapshot.unblockRequest = unblockRequest;
 
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
@@ -3548,7 +3559,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             !activeExecutionRun &&
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            !blockedInteractionWake
+            !blockedInteractionWake &&
+            !unblockRequest
           ) {
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
