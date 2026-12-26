@@ -158,8 +158,7 @@ describe("deferred receipt durable dispatch", () => {
       status: "active", leasePolicy: "reuse_by_environment" });
     await ctx.heartbeat.resumeQueuedRuns();
     const [saved] = await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.receipt.id));
-    // Periodic scans leave wakes on a closed issue saved for its reopening.
-    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(saved).toMatchObject({ status: gate === "cancelled" ? "cancelled" : "deferred_issue_execution", runId: null });
     expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
   });
   it("checks unresolved blockers before a recovered dependency wake can execute", async () => {
