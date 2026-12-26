@@ -173,7 +173,7 @@ if (process.argv.includes('--acp-fixture')) {
       const [environment] = await db.insert(environments).values({ driver: "ssh", name: `Heartbeat SSH ${key}`, config: storedConfig }).returning();
       await secretService(db).replaceSecretRefsForInstanceTarget({ targetType: "environment", targetId: environment.id },
         await collectEnvironmentSecretRefs({ db, environment: { id: environment.id, driver: "ssh", config: storedConfig } }));
-      const adapterConfig = { command, ...(engine === "cli" ? { engine: "cli" } : { agentCommand: `${shellQuote(command)} --acp-fixture`, acpWarmHandleIdleMs: 60_000 }),
+      const adapterConfig = { command, ...(engine === "cli" ? { engine: "cli", resumeSessions: true } : { agentCommand: `${shellQuote(command)} --acp-fixture`, acpWarmHandleIdleMs: 60_000 }),
         model, timeoutSec: 20, ...(!provider ? { env: { [authEnv]: "synthetic-selected-ssh-key" } } : {}) };
       await db.insert(agents).values({ id: agentId, companyId, name: `${adapterType} SSH task`, adapterType, status: "idle",
         defaultEnvironmentId: environment.id, adapterConfig,
