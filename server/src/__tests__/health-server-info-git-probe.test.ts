@@ -11,18 +11,20 @@ import type { ServerGitInfo } from "@paperclipai/shared";
 const BUILD_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const POLL_INTERVAL_MS = 5000;
 
-const serverGit = vi.hoisted(() => ({ execFile: vi.fn() }));
+const serverGit = vi.hoisted(() => ({ execFile: vi.fn(), execFileSync: vi.fn() }));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const { promisify } = await import("node:util");
   const actual = await importOriginal<typeof import("node:child_process")>();
   const execFileAsync = promisify(actual.execFile) as (...values: unknown[]) => unknown;
   serverGit.execFile.mockImplementation((...args: unknown[]) => execFileAsync(...args));
+  serverGit.execFileSync.mockImplementation((...args: unknown[]) =>
+    (actual.execFileSync as (...values: unknown[]) => unknown)(...args));
   const execFile = Object.assign(
     (...args: unknown[]) => (actual.execFile as (...values: unknown[]) => unknown)(...args),
     { [promisify.custom]: serverGit.execFile },
   );
-  return { ...actual, execFile };
+  return { ...actual, execFile, execFileSync: serverGit.execFileSync };
 });
 
 const { healthRoutes } = await import("../routes/health.js");
@@ -41,7 +43,7 @@ const healthOptionsAsAppPassesThem: HealthOptions = {
 };
 
 function serverGitStarts(): number {
-  return serverGit.execFile.mock.calls.filter(([command]) => command === "git").length;
+  return [...serverGit.execFile.mock.calls, ...serverGit.execFileSync.mock.calls].filter(([command]) => command === "git").length;
 }
 
 function fixtureGit(cwd: string, ...args: string[]) {
@@ -119,6 +121,7 @@ beforeEach(() => {
   vi.stubEnv("PAPERCLIP_BUILD_COMMIT", undefined);
   vi.useFakeTimers({ toFake: ["Date"] });
   serverGit.execFile.mockClear();
+  serverGit.execFileSync.mockClear();
   resetServerInfoCacheForTests();
   setStartupRecoveryPhase("ready");
 });
