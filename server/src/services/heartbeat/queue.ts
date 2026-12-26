@@ -429,6 +429,33 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
     .prepare(`heartbeat_deferred_stranded_queues_${shape}`),
 );
 
+const deferredOwnerWaitsStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
+  db
+    .select({
+      id: agentWakeupRequests.id,
+      companyId: agentWakeupRequests.companyId,
+      issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'`,
+    })
+    .from(agentWakeupRequests)
+    .innerJoin(issues, and(
+      eq(issues.companyId, agentWakeupRequests.companyId),
+      sql`${issues.id} = ${WAKEUP_PAYLOAD_ISSUE_UUID_SQL}`,
+    ))
+    .innerJoin(companies, and(eq(companies.id, issues.companyId), sql`${companies.status} = 'active'`))
+    .where(and(
+      shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
+      shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
+      sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      executionOwnerWaitCondition(),
+      isNull(issues.executionRunId),
+      sql`${issues.status} not in ('done', 'cancelled')`,
+      shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
+    ))
+    .orderBy(asc(agentWakeupRequests.updatedAt))
+    .limit(50)
+    .prepare(`heartbeat_deferred_owner_waits_${shape}`),
+);
+
 const deferredLatestIssueRunStatement = preparedStatement<any, Db>((db) =>
   db
     .select({
@@ -3351,11 +3378,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // existed, and nothing announces the old process's exit. Release the
     // task's latest legacy run again for those waits; the release rechecks
     // the owner under the task lock and promotes only once it is gone.
-    const ownerWaits = scopedProbe?.hasQueuedCommentInterrupt ? [] : await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
+    const ownerWaits: Array<{ id: string; companyId: string; issueId: string }> = scopedProbe?.hasQueuedCommentInterrupt
+      ? []
+      : usePrepared
+        ? await deferredOwnerWaitsStatements(db, scopeShape).execute(scopeParams)
+        : await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
       issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'` })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
-        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`))
+        sql`${issues.id} = ${WAKEUP_PAYLOAD_ISSUE_UUID_SQL}`))
       .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
