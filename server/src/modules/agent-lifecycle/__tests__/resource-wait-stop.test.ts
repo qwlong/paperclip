@@ -73,8 +73,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     { controllerLeaseExpiresAt: new Date("2099-01-01T00:00:00Z") },
     { runnerProfileJson: { nativeExecutionInput: {} } }, { runnerProfileJson: { remoteWorkspace: {} } },
     { runnerProfileJson: { nativeWorkspaceSync: {} } },
-  ])("rejects contradictory run evidence: %j", async patch => {
-    const { agent, run } = await fixture();
+  ].flatMap(patch => (["preparing", "settled"] as const)
+    // These patches drop the resource-wait code or the conversation adapter. A
+    // settled run without either has its own stop proof.
+    .filter(stage => stage === "preparing" || !("errorCode" in patch || "runnerProfileJson" in patch))
+    .map(stage => [stage, patch] as const)))("rejects contradictory %s run evidence: %j", async (stage, patch) => {
+    const { agent, run } = await fixture("workspace_busy", stage);
     await db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, run.id));
     const [changed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(await canRetryStoppedRun(db, changed)).toBe(false);
@@ -105,8 +109,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     { provider: "local", status: "released", cleanupStatus: "failed", releasedAt: new Date(0) },
     { provider: "local", status: "released", cleanupStatus: "success", releasedAt: new Date(0), metadata: { pendingCleanupInFlight: true } },
     { provider: "ssh", status: "released", cleanupStatus: "success", releasedAt: new Date(0), providerLeaseId: "synthetic-lease" },
-  ])("requires resource cleanup proof: %j", async lease => {
-    const { agent, run } = await fixture();
+  ].flatMap(lease => ["preparing", "settled"].map(stage => [stage, lease] as const)))("requires %s resource cleanup proof: %j", async (stage, lease) => {
+    const { agent, run } = await fixture("workspace_busy", stage);
     await db.insert(environmentLeases).values({ companyId: run.companyId, heartbeatRunId: run.id, ...lease });
     expect(await canRetryStoppedRun(db, run)).toBe(false);
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);

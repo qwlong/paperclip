@@ -291,6 +291,34 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
       expect(burstResults.filter((r) => !r.allowed)).toHaveLength(3);
     });
 
+    it("admits a run without the company lock when the company has no attempted-run cap", async () => {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "No run cap", issuePrefix: `N${companyId.slice(0, 6)}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer" });
+      const attempt = () => budgetService(db).recordRunAttempt(companyId, { agentId, projectId: null, triggerKind: "manual" });
+      const whileCompanyLocked = () => db.transaction(async (tx) => {
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        const pending = attempt();
+        const outcome = await Promise.race([
+          pending.then(() => "admitted" as const),
+          new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 2_000)),
+        ]);
+        return { outcome, pending };
+      });
+
+      const uncapped = await whileCompanyLocked();
+      expect(uncapped.outcome).toBe("admitted");
+      expect(await uncapped.pending).toEqual({ allowed: true, block: null });
+
+      await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
+        metric: "attempted_runs", windowKind: "rolling_72h", amount: 1 });
+      const capped = await whileCompanyLocked();
+      expect(capped.outcome).toBe("waiting");
+      expect((await capped.pending).allowed).toBe(true);
+      expect((await attempt()).allowed).toBe(false);
+    });
+
     it("permits an agent-scoped cap of 1 to reserve budget for attempt #1 while blocking attempt #2", async () => {
       const { companyId, agentId } = await seedCompanyAndAgent();
       const budgets = budgetService(db);

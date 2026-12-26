@@ -14,10 +14,8 @@ import { PRE_DISPATCH_RESOURCE_WAIT_SPECS } from "./pre-dispatch-execution-evide
 const RESOURCE_WAIT_ERROR_CODES = new Set<string>(PRE_DISPATCH_RESOURCE_WAIT_SPECS.flatMap(spec => spec.errorCodes));
 
 /** Recorded only after the adapter returned, setup failed, or a queued run was
- * cancelled, each before a provider process existed. A resource wait records its
- * own kind and has its own proof, so bootstrap evidence there is contradictory. */
+ * cancelled, each before a provider process existed. */
 function provesNoProviderWork(run: typeof heartbeatRuns.$inferSelect) {
-  if (RESOURCE_WAIT_ERROR_CODES.has(run.errorCode ?? "")) return false;
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   return recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
@@ -31,6 +29,13 @@ async function neverReachedDispatch(db: Db, run: typeof heartbeatRuns.$inferSele
     ? Boolean(run.controllerBootId && run.controllerBootId !== legacyControllerBootId)
     : run.executionStage === "settled" && !run.runtimeModeResolvedAt || run.errorCode === DISPATCH_DECLINED_FOR_REPAIR_CODE;
   return stoppedBeforeDispatch && !await hasRecordedExecution(db, run);
+}
+
+/** A resource wait can still owe a workspace restore or a lease cleanup, which
+ * only `isCancelledNativeStartup` checks, so these general proofs exclude it. */
+async function stoppedBeforeProviderWork(db: Db, run: typeof heartbeatRuns.$inferSelect) {
+  if (RESOURCE_WAIT_ERROR_CODES.has(run.errorCode ?? "")) return false;
+  return provesNoProviderWork(run) || await neverReachedDispatch(db, run);
 }
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
@@ -105,8 +110,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !provesNoProviderWork(run) &&
-        !await neverReachedDispatch(db, run) &&
+        !await stoppedBeforeProviderWork(db, run) &&
         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
   }

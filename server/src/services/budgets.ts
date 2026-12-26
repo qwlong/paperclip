@@ -484,6 +484,14 @@ export function budgetPoliciesForRun(
   );
 }
 
+async function companyHasRunAttemptCap(db: Db, companyId: string) {
+  const [cap] = await db.select({ id: budgetPolicies.id }).from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, companyId), eq(budgetPolicies.isActive, true),
+    eq(budgetPolicies.metric, "attempted_runs"), sql`${budgetPolicies.amount} > 0`,
+  )).limit(1);
+  return Boolean(cap);
+}
+
 export type RetainedBudgetScopeRows = {
   company?: Parameters<typeof companyScopeRecord>[0];
   agent?: Parameters<typeof agentScopeRecord>[0] & { id: string; lifecycleState?: string };
@@ -3594,10 +3602,14 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
         tx => budgetServiceInTransaction(tx).getInvocationBlock(companyId, agentId, context))),
-    recordRunAttempt: (companyId: string, input: RunAttemptRecordInput) =>
-      withAccountingTransaction(db, companyId, async (tx, publications) =>
+    recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
+      // Every run claim comes through here. Without a cap there is nothing to
+      // count, so the claim must not queue behind the company accounting lock.
+      if (!await companyHasRunAttemptCap(db, companyId)) return { allowed: true as const, block: null };
+      return withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).recordRunAttempt(companyId, input),
-      ),
+      );
+    },
     markRunAttemptPreLeaseFailed: (companyId: string, input: Omit<RunAttemptRecordInput, "outcome">) =>
       withAccountingTransaction(db, companyId, async (tx, publications) =>
         budgetServiceInTransaction(tx, publications, { evaluate: true, now: new Date() }).markRunAttemptPreLeaseFailed(companyId, input),
