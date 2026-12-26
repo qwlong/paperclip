@@ -267,18 +267,6 @@ const deferredScopedProbeStatements = preparedStatements<"request" | "company_re
     .prepare(`heartbeat_deferred_scoped_probe_${shape}`),
 );
 
-/**
- * Periodic scans leave wakes on a closed issue saved for its reopening:
- * retrying one behind a legacy run never settles it. A native run finishes
- * without the in-process release, so these scans must settle its waits.
- */
-const deferredWakeIssueScannableSql = sql`(${issues.status} not in ('done', 'cancelled') or (
-  select latest_issue_run.runtime_mode from heartbeat_runs latest_issue_run
-  where latest_issue_run.company_id = ${issues.companyId}
-    and (latest_issue_run.context_snapshot->>'issueId' = ${issues.id}::text
-      or latest_issue_run.native_issue_id = ${issues.id})
-  order by latest_issue_run.created_at desc, latest_issue_run.id desc limit 1) = 'native')`;
-
 const deferredPendingInterruptsStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
@@ -293,7 +281,7 @@ const deferredPendingInterruptsStatements = preparedStatements<DeferredScopeShap
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
       sql`${companies.status} = 'active'`,
-      deferredWakeIssueScannableSql,
+      sql`${issues.status} not in ('done', 'cancelled')`,
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
       lte(agentWakeupRequests.updatedAt, columnPlaceholder("staleBefore", agentWakeupRequests.updatedAt)),
       shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
@@ -397,6 +385,18 @@ const deferredOrphanedChatWakesStatements = preparedStatements<DeferredScopeNoCu
     .limit(50)
     .prepare(`heartbeat_deferred_orphaned_chat_wakes_${shape}`),
 );
+
+/**
+ * Periodic scans leave wakes on a closed issue saved for its reopening:
+ * retrying one behind a legacy run never settles it. A native run finishes
+ * without the in-process release, so the stranded-queue scan settles its waits.
+ */
+const deferredWakeIssueScannableSql = sql`(${issues.status} not in ('done', 'cancelled') or (
+  select latest_issue_run.runtime_mode from heartbeat_runs latest_issue_run
+  where latest_issue_run.company_id = ${issues.companyId}
+    and (latest_issue_run.context_snapshot->>'issueId' = ${issues.id}::text
+      or latest_issue_run.native_issue_id = ${issues.id})
+  order by latest_issue_run.created_at desc, latest_issue_run.id desc limit 1) = 'native')`;
 
 const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
@@ -3128,7 +3128,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
               sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
               eq(companies.status, "active"),
-              deferredWakeIssueScannableSql,
+              notInArray(issues.status, ["done", "cancelled"]),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
               lte(agentWakeupRequests.updatedAt, staleBefore),
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
