@@ -4193,29 +4193,16 @@ export async function fileQueryAnswerAsPage(ctx: PluginContext, input: FileQuery
   };
 }
 
-/**
- * Resolve the company a wiki tool call operates on.
- *
- * The company always comes from the agent run context that the host supplies,
- * never from the tool parameters. A model can put any value into a tool
- * parameter, so a parameter is not evidence of anything; the run context is the
- * only authoritative statement of which company the run belongs to.
- *
- * The tool schemas no longer declare `companyId`, but an older caller can still
- * send one. When it does, it must match the run company exactly. A mismatch is
- * refused instead of being silently honoured or silently ignored, so that a
- * caller which believes it is addressing another company gets told it is wrong.
- */
-function toolCompanyId(runCtx: ToolRunContext | undefined, params: ToolParams): string {
-  const runCompanyId = stringField(runCtx?.companyId);
-  if (!runCompanyId) {
-    throw new Error("Wiki tools require an agent run context that names a company");
+function resolveToolCompanyId(params: ToolParams, runCtx: ToolRunContext): string {
+  const boundCompanyId = typeof runCtx?.companyId === "string" ? runCtx.companyId.trim() : "";
+  if (!boundCompanyId) {
+    throw new Error("Active run context is missing companyId");
   }
-  const requestedCompanyId = stringField(params.companyId);
-  if (requestedCompanyId && requestedCompanyId !== runCompanyId) {
-    throw new Error("companyId parameter does not match the company of the agent run");
+  const requested = typeof params?.companyId === "string" ? params.companyId.trim() : "";
+  if (requested && requested !== boundCompanyId) {
+    throw new Error("companyId must match the active run's company");
   }
-  return runCompanyId;
+  return boundCompanyId;
 }
 
 export async function registerWikiTools(ctx: PluginContext) {
@@ -4275,8 +4262,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Search indexed wiki page and source metadata.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_search")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const query = requireString(input.query, "query");
@@ -4305,7 +4292,7 @@ export async function registerWikiTools(ctx: PluginContext) {
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_query")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
     const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const query = requireString(input.query, "query");
@@ -4349,8 +4336,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Read a markdown wiki page from the configured local wiki root.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_read_page")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const path = assertPagePath(requireString(input.path, "path"));
@@ -4363,9 +4350,9 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Atomically write a markdown wiki page after plugin path validation.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_write_page")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
+    const input = (params ?? {}) as ToolParams;
     const result = await writeWikiPage(ctx, {
-      companyId: toolCompanyId(runCtx, input),
+      companyId: resolveToolCompanyId(input, runCtx),
       wikiId: stringField(input.wikiId),
       spaceSlug: stringField(input.spaceSlug),
       path: requireString(input.path, "path"),
@@ -4382,8 +4369,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Return a structured proposed page write without changing files.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_propose_patch")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const path = assertPagePath(requireString(input.path, "path"));
@@ -4409,8 +4396,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Return captured raw source metadata from the plugin index.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_list_sources")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const limit = normalizeLimit(input.limit, 50, 200);
@@ -4433,8 +4420,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Read a captured raw source from the configured local wiki root.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_read_source")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const rawPath = assertRawPath(requireString(input.rawPath, "rawPath"));
@@ -4447,8 +4434,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Append a maintenance note to wiki/log.md.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_append_log")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const entry = requireString(input.entry, "entry");
@@ -4483,9 +4470,9 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Atomically replace wiki/index.md with optional hash conflict checks.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_update_index")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
+    const input = (params ?? {}) as ToolParams;
     const result = await writeWikiPage(ctx, {
-      companyId: toolCompanyId(runCtx, input),
+      companyId: resolveToolCompanyId(input, runCtx),
       wikiId: stringField(input.wikiId),
       spaceSlug: stringField(input.spaceSlug),
       path: "wiki/index.md",
@@ -4501,8 +4488,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Return indexed backlinks for a wiki page.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_list_backlinks")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const path = assertPagePath(requireString(input.path, "path"));
@@ -4525,8 +4512,8 @@ export async function registerWikiTools(ctx: PluginContext) {
     description: "Return the known page index from plugin metadata.",
     parametersSchema: ctx.manifest.tools?.find((tool) => tool.name === "wiki_list_pages")?.parametersSchema ?? { type: "object" },
   }, async (params: unknown, runCtx: ToolRunContext): Promise<ToolResult> => {
-    const input = params as ToolParams;
-    const companyId = toolCompanyId(runCtx, input);
+    const input = (params ?? {}) as ToolParams;
+    const companyId = resolveToolCompanyId(input, runCtx);
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const rows = await ctx.db.query<{ path: string; title: string | null; page_type: string | null }>(
@@ -4547,7 +4534,7 @@ export async function registerWikiTools(ctx: PluginContext) {
  * host resolves the company itself and writes it over the caller's parameters
  * before the handler runs, so the parameter is host-authorized. An agent tool
  * has no such guarantee, because its parameters come from a model, so tools use
- * `toolCompanyId` and take the company from the run context instead.
+ * `resolveToolCompanyId` and take the company from the run context instead.
  */
 export function readCompanyIdFromParams(params: Record<string, unknown>): string {
   return requireString(params.companyId, "companyId");

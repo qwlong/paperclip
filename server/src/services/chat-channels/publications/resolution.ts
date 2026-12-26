@@ -1,3 +1,4 @@
+import { notifyVoicePublication } from "../../voice/voice-reply-notifications.js";
 import { providerEffectPayload } from "../provider-effects.js";
 import { notifyChatDeliveryWork, notifyChatPublicationWork, notifyChatActionWork } from "../../chat-work-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
@@ -14,6 +15,7 @@ import type { createProviderEffects } from "../provider-effects.js";
 import { resolveTeamsFilePublication } from "../microsoft-teams/file-resolution.js";
 import { recordPhotonPublicationRetry } from "../imessage-photon/publication-retry.js";
 import { resolveSlackFileReceipt } from "../slack/file-receipt-resolution.js";
+import { resolveMicrosoftTeamsToolWriteAction } from "../../connectors/microsoft-teams-tool-file-recovery.js";
 type ResolutionOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
@@ -112,7 +114,7 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
             code: "chat_file_transfer_resolution_required",
           },
         );
-      await notifyChatPublicationWork(tx);
+      await notifyChatPublicationWork(tx, current);
       return tx
         .update(chatPublications)
         .set({
@@ -217,7 +219,8 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
             action === "retry_anyway"
           ) { await recordPhotonPublicationRetry(tx, endpointId, publication, userId); }
           const now = new Date();
-          await notifyChatPublicationWork(tx);
+          await notifyChatPublicationWork(tx, publication);
+          await notifyVoicePublication(tx, initialRecord.endpoint, publication.conversationId);
           await tx
             .update(chatPublications)
             .set(
@@ -332,6 +335,16 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
   ) {
     const initialRecord = await endpointRecord(endpointId);
     if (!initialRecord) throw notFound("Chat endpoint not found");
+    if (
+      await resolveMicrosoftTeamsToolWriteAction(db, {
+        endpointId,
+        actionId,
+        resolution,
+        userId,
+      })
+    ) {
+      return;
+    }
 
     if (resolution === "retry_anyway") {
       await withCredentialMutationLease(

@@ -1,10 +1,12 @@
 import { sql } from "drizzle-orm";
 import { check, pgTable, uuid, text, timestamp, integer, jsonb, index, uniqueIndex, foreignKey } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
+import { projects } from "./projects.js";
 import { agents } from "./agents.js";
 import { companySecretProviderConfigs } from "./company_secret_provider_configs.js";
 import { userSecretDefinitions } from "./user_secret_definitions.js";
 import { plugins } from "./plugins.js";
+import { teams } from "./teams.js";
 
 export const companySecrets = pgTable(
   "company_secrets",
@@ -12,9 +14,12 @@ export const companySecrets = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
     scope: text("scope").notNull().default("company"),
+    systemPurpose: text("system_purpose"),
     ownerUserId: text("owner_user_id"),
     ownerAgentId: uuid("owner_agent_id"),
+    ownerProjectId: uuid("owner_project_id"),
     ownerPluginId: uuid("owner_plugin_id").references(() => plugins.id, { onDelete: "cascade" }),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     userSecretDefinitionId: uuid("user_secret_definition_id").references(() => userSecretDefinitions.id, { onDelete: "set null" }),
     key: text("key").notNull(),
     name: text("name").notNull(),
@@ -39,6 +44,9 @@ export const companySecrets = pgTable(
     companyIdx: index("company_secrets_company_idx").on(table.companyId),
     companyScopeIdx: index("company_secrets_company_scope_idx").on(table.companyId, table.scope),
     companyOwnerIdx: index("company_secrets_company_owner_idx").on(table.companyId, table.ownerUserId),
+    companyOwnerTeamIdx: index("company_secrets_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     userDefinitionOwnerIdx: index("company_secrets_user_definition_owner_idx").on(
       table.companyId,
       table.userSecretDefinitionId,
@@ -46,6 +54,9 @@ export const companySecrets = pgTable(
     ),
     companyProviderIdx: index("company_secrets_company_provider_idx").on(table.companyId, table.provider),
     agentOwner: foreignKey({ columns: [table.companyId, table.ownerAgentId], foreignColumns: [agents.companyId, agents.id] }).onDelete("cascade"),
+    projectOwner: foreignKey({ columns: [table.companyId, table.ownerProjectId], foreignColumns: [projects.companyId, projects.id] }).onDelete("cascade"),
+    projectInstanceOwnerKeyUq: uniqueIndex("company_secrets_project_instance_owner_key_uq").on(table.companyId, table.ownerProjectId, table.ownerPluginId, table.key)
+      .where(sql`${table.scope} = 'instance' and ${table.deletedAt} is null`),
     instanceOwnerKeyUq: uniqueIndex("company_secrets_instance_owner_key_uq").on(table.companyId, table.ownerAgentId, table.ownerPluginId, table.key)
       .where(sql`${table.scope} = 'instance' and ${table.deletedAt} is null`),
     providerConfigIdx: index("company_secrets_provider_config_idx").on(table.providerConfigId),
@@ -64,16 +75,22 @@ export const companySecrets = pgTable(
         ${table.scope} = 'company'
         and ${table.ownerUserId} is null
         and ${table.userSecretDefinitionId} is null
-        and ${table.ownerAgentId} is null and ${table.ownerPluginId} is null
+        and ${table.ownerAgentId} is null and ${table.ownerProjectId} is null and ${table.ownerPluginId} is null and ${table.ownerTeamId} is null
       ) or (
         ${table.scope} = 'user'
         and ${table.ownerUserId} is not null
         and ${table.userSecretDefinitionId} is not null
-        and ${table.ownerAgentId} is null and ${table.ownerPluginId} is null
+        and ${table.ownerAgentId} is null and ${table.ownerProjectId} is null and ${table.ownerPluginId} is null and ${table.ownerTeamId} is null
       ) or (
         ${table.scope} = 'instance'
         and ${table.ownerUserId} is null and ${table.userSecretDefinitionId} is null
-        and ${table.ownerAgentId} is not null and ${table.ownerPluginId} is not null
+        and (${table.ownerAgentId} is not null) <> (${table.ownerProjectId} is not null)
+        and ${table.ownerPluginId} is not null and ${table.ownerTeamId} is null
+      ) or (
+        ${table.scope} = 'team'
+        and ${table.ownerUserId} is null
+        and ${table.userSecretDefinitionId} is null
+        and ${table.ownerAgentId} is null and ${table.ownerProjectId} is null and ${table.ownerPluginId} is null
       )`,
     ),
   }),

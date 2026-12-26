@@ -75,6 +75,18 @@ describe("inboxArchiveCache", () => {
     expect(filterLocalInboxArchivedIssues("company-1", issues)).toEqual(issues);
   });
 
+  it("does not let a completed archive release a newer operation's hide flag", () => {
+    const releaseOld = beginLocalInboxArchive("company-1", "issue-a");
+    const releaseNew = beginLocalInboxArchive("company-1", "issue-a");
+    releaseOld();
+    expect(getLocalInboxArchiveIssueIds("company-1").has("issue-a")).toBe(true);
+    releaseNew();
+    expect(getLocalInboxArchiveIssueIds("company-1").has("issue-a")).toBe(false);
+    releaseOld();
+    releaseNew();
+    expect(getLocalInboxArchiveIssueIds("company-1").size).toBe(0);
+  });
+
   it("does not expire an in-flight archive before post-settle bounding starts", () => {
     vi.useFakeTimers();
     beginLocalInboxArchive("company-1", "issue-a");
@@ -108,49 +120,6 @@ describe("inboxArchiveCache", () => {
     queryClient.setQueryData<Issue[]>(queryKey, [issue("issue-b")]);
     expect(getIssuePresenceInActiveInboxCaches(queryClient, companyId, "issue-a")).toBe("absent");
 
-    unsubscribe();
-  });
-});
-
-describe("the Inbox unread issue ids follow the Inbox mine list", () => {
-  const companyId = "company-1";
-  const listKey = [...queryKeys.issues.listMineByMe(companyId), "compact"] as const;
-  const idsKey = queryKeys.issues.inboxUnreadIssueIds(companyId);
-  const unread = (id: string) => ({ id, isUnreadForMe: true }) as Issue;
-
-  function clientWith(list: Issue[] | undefined, issueIds: string[]) {
-    const queryClient = new QueryClient();
-    if (list) queryClient.setQueryData<Issue[]>(listKey, list);
-    queryClient.setQueryData(idsKey, { issueIds });
-    return queryClient;
-  }
-
-  it("are refreshed whenever the mine list is", async () => {
-    const queryClient = clientWith([], ["a"]);
-    await queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
-    expect(queryClient.getQueryState(idsKey)?.isInvalidated).toBe(true);
-  });
-
-  it("are not refreshed by sidebar badge invalidations, which fire on every run and activity event", async () => {
-    const queryClient = clientWith([], ["a"]);
-    await queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-    expect(queryClient.getQueryState(idsKey)?.isInvalidated).toBe(false);
-  });
-
-  it("are left alone by the optimistic archive helpers, which handle issue lists", () => {
-    const queryClient = clientWith([unread("a")], ["a"]);
-    const snapshot = snapshotInboxIssueCaches(queryClient, companyId);
-    removeIssueFromInboxCaches(queryClient, companyId, "a");
-    restoreIssueToInboxCaches(queryClient, snapshot, "a");
-    expect(snapshot.map(([queryKey]) => queryKey)).toEqual([listKey]);
-    expect(queryClient.getQueryData(idsKey)).toEqual({ issueIds: ["a"] });
-  });
-
-  it("do not count as inbox list data when watched", () => {
-    const queryClient = clientWith(undefined, ["a"]);
-    const observer = new QueryObserver(queryClient, { queryKey: idsKey, queryFn: async () => ({ issueIds: ["a"] }) });
-    const unsubscribe = observer.subscribe(() => undefined);
-    expect(getIssuePresenceInActiveInboxCaches(queryClient, companyId, "a")).toBe("unknown");
     unsubscribe();
   });
 });

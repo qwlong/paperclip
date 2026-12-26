@@ -1,15 +1,56 @@
 import type { Request, RequestHandler } from "express";
+import { isIP } from "node:net";
+
+function numericAddress(value: string | undefined): string | null {
+  const address = value?.trim().toLowerCase().replace(/^\[([^\]]+)\]$/, "$1");
+  if (!address || isIP(address) === 0) return null;
+  if (isIP(address) === 4) return address;
+  try {
+    const canonical = new URL(`http://[${address}]`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([\da-f]+):([\da-f]+)$/.exec(canonical);
+    if (!mapped) return canonical;
+    const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
+    return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+  } catch { return null; }
+}
 
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
-  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+  const address = numericAddress(normalized);
+  return normalized === "localhost" || address === "127.0.0.1" || address === "::1";
+}
+
+function isDirectLocalApiRequest(req: Request, hostname: string): boolean {
+  if (req.path !== "/api" && !req.path.startsWith("/api/")) return false;
+  if (Object.keys(req.headers ?? {}).some(key => key.toLowerCase() === "forwarded" || key.toLowerCase().startsWith("x-forwarded-"))) return false;
+  // Only a numeric Host is eligible; URL userinfo or a DNS name cannot borrow
+  // the listener's address. Socket metadata supplies the actual local authority.
+  if (!/^(?:\[[\da-f:.]+\]|[\d.]+)(?::\d+)?$/i.test(req.header("host")?.trim() ?? "")) return false;
+  const host = numericAddress(hostname), local = numericAddress(req.socket?.localAddress), remote = numericAddress(req.socket?.remoteAddress);
+  if (!host || !local || !remote || host !== local) return false;
+  return remote === local || remote === "::1" || remote.startsWith("127.");
+}
+
+function isTrustedProxyPeer(req: Request): boolean {
+  const remoteAddress = req.socket?.remoteAddress;
+  const trustProxy = req.app?.get?.("trust proxy fn");
+  return Boolean(
+    remoteAddress
+      && typeof trustProxy === "function"
+      && trustProxy(remoteAddress, 0),
+  );
 }
 
 function extractHostname(req: Request): string | null {
-  const forwardedHost = req.header("x-forwarded-host")?.split(",")[0]?.trim();
+  const forwardedHost = isTrustedProxyPeer(req)
+    ? req.header("x-forwarded-host")?.split(",")[0]?.trim()
+    : undefined;
   const hostHeader = req.header("host")?.trim();
   const raw = forwardedHost || hostHeader;
   if (!raw) return null;
+  if (raw.includes("@") || /[\s/\\?#]/.test(raw)) {
+    return raw.toLowerCase();
+  }
 
   try {
     return new URL(`http://${raw}`).hostname.trim().toLowerCase();
@@ -81,7 +122,7 @@ export function privateHostnameGuard(opts: {
       return;
     }
 
-    if (isLoopbackHostname(hostname) || allowSet.has(hostname)) {
+    if (isLoopbackHostname(hostname) || allowSet.has(hostname) || isDirectLocalApiRequest(req, hostname)) {
       next();
       return;
     }

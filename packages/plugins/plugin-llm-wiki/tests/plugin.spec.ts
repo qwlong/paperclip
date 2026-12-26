@@ -3798,7 +3798,7 @@ Duplicate headings receive stable suffixes.
     const offenders: string[] = [];
     for (const name of declaredToolNames) {
       const outcome = await toolOutcome(harness, name, { companyId: OTHER_COMPANY_ID, wikiId: "default" }, COMPANY_ID);
-      if (!outcome.includes("companyId parameter does not match the company of the agent run")) {
+      if (!outcome.includes("companyId must match the active run's company")) {
         offenders.push(`${name}: ${outcome}`);
       }
     }
@@ -3815,7 +3815,7 @@ Duplicate headings receive stable suffixes.
     const offenders: string[] = [];
     for (const name of declaredToolNames) {
       const outcome = await toolOutcome(harness, name, { companyId: COMPANY_ID, wikiId: "default" }, "");
-      if (!outcome.includes("require an agent run context that names a company")) {
+      if (!outcome.includes("Active run context is missing companyId")) {
         offenders.push(`${name}: ${outcome}`);
       }
     }

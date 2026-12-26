@@ -1,14 +1,20 @@
+import { teamsPublicationCard } from "../microsoft-teams/cards.js";
+import { slackPublicationCard } from "../slack/cards.js";
+import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
+import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
 import { createOutboundAttachments } from "../outbound-attachments.js";
 import { discordMarkdownAttachment } from "../discord/messages.js";
-import { telegramMarkdownAttachment } from "../telegram/messages.js";
+import {
+  telegramMarkdownAttachment,
+  telegramMessageMatchesThread,
+} from "../telegram/messages.js";
 
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
 
 import { createChatPublicationReplacement } from "../publication-replacement.js";
 
-import { voiceSessionService } from "../../voice/voice-session-service.js";
 
 import { voiceSessionStore } from "../../voice/voice-session-store.js";
 import { type ChatRuntime } from "../../chat-runtime.js";
@@ -87,12 +93,10 @@ type PublicationTransportOptions = {
   runtimeFor: (endpoint: EndpointRow) => Promise<ChatEndpointRuntime>;
   runtimeGeneration: (setup: ChatEndpointSetupState) => number;
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
-  voice: Pick<ReturnType<typeof voiceSessionService>, "pushReplies">;
   voiceStore: Pick<ReturnType<typeof voiceSessionStore>, "enqueuePublication">;
-  scheduleMessageProcessing: (task: () => Promise<void>) => void;
 };
 export function createChatPublicationTransport(db: Db, options: PublicationTransportOptions) {
-  const { endpointRecord, fetchImpl, getTaskBaseUrl, publicationFiles, receiptReactionCompletionRunId, runIdFromMilestonePublication, runtime, runtimeFor, runtimeGeneration, CAPABILITIES, voice, voiceStore, scheduleMessageProcessing } = options;
+  const { endpointRecord, fetchImpl, getTaskBaseUrl, publicationFiles, receiptReactionCompletionRunId, runIdFromMilestonePublication, runtime, runtimeFor, runtimeGeneration, CAPABILITIES, voiceStore } = options;
   const { deliverPhotonPublication } = createPhotonPublicationDelivery(db, { endpointRecord, runtimeGeneration, runtime, receiptReactionCompletionRunId, getTaskBaseUrl });
 
 
@@ -102,16 +106,25 @@ async function attemptProviderPublication<T>(
   return await send();
 }
 
+function isProviderEditUnchangedError(
+  provider: ChatProvider,
+  error: unknown,
+): boolean {
+  return provider === "telegram" && isTelegramMessageNotModifiedError(error);
+}
+
 async function editOrPostProviderPublication<T>(
+  provider: ChatProvider,
   edit: () => Promise<T>,
   post: () => Promise<T>,
+  notModifiedResult?: () => T,
 ): Promise<T> {
   try {
     return await edit();
   } catch (error) {
-    // A definite 404 proves the old progress comment no longer exists. It is
-    // therefore safe to create a replacement without risking a duplicate.
-    // Ambiguous transport failures must still enter delivery_unknown.
+    if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
+      return notModifiedResult();
+    }
     if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
       throw error;
     return await post();
@@ -122,6 +135,9 @@ function safeCardForPublication(
   payload: SafeChatPublicationPayload,
   provider: ChatProvider,
 ) {
+  if (provider === "slack") return slackPublicationCard(payload);
+  if (provider === "telegram") return telegramPublicationCard(payload);
+  if (provider === "microsoft-teams") return teamsPublicationCard(payload);
   if (!payload.card) return null;
   const children = [];
   if (payload.card.body) children.push(CardText(payload.card.body));
@@ -131,12 +147,7 @@ function safeCardForPublication(
           id: action.actionId,
           label: action.label,
           style: action.style ?? "default",
-          // Telegram encodes both id and value into callback_data, whose hard
-          // limit is 64 bytes. Its opaque action id resolves through the
-          // durable token ledger, so repeating the interaction UUID is both
-          // unnecessary and too large. Other adapters retain the value as a
-          // defense-in-depth binding supported by their larger envelopes.
-          value: provider === "telegram" ? undefined : payload.interactionId,
+          value: payload.interactionId,
           actionType: isChatQuestionFormOpenActionId(action.actionId)
             ? "modal"
             : undefined,
@@ -191,7 +202,6 @@ function safeCardForPublication(
   async function postSafePublication(input: PublicationTransportInput) {
     if (input.endpoint.provider === "speko") {
       const receipt = await voiceStore.enqueuePublication(input.endpoint.companyId, input.publication.id);
-      scheduleMessageProcessing(() => voice.pushReplies(25, input.endpoint.companyId, input.endpoint.id).then(() => undefined));
       return receipt;
     }
     if (input.endpoint.provider === "github" && ["failed", "completed"].includes(input.payload.progressState ?? "") &&
@@ -311,14 +321,27 @@ function safeCardForPublication(
           ? "Complete response attached."
           : "Paperclip attached the complete response to preserve its Markdown formatting.";
     }
+    const effectiveReplaceProviderMessageId =
+      input.replaceProviderMessageId &&
+      (input.endpoint.provider !== "telegram" ||
+        telegramMessageMatchesThread(thread.id, input.replaceProviderMessageId))
+        ? input.replaceProviderMessageId
+        : null;
+    const existingEditResult = () =>
+      ({
+        id: effectiveReplaceProviderMessageId!,
+        threadId: thread.id,
+        raw: {},
+      }) as Awaited<ReturnType<typeof thread.post>>;
     if (card && CAPABILITIES[input.endpoint.provider].cards) {
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   {
                     card,
                     fallbackText: text,
@@ -331,6 +354,7 @@ function safeCardForPublication(
                   fallbackText: text,
                   ...(files.length ? { files } : {}),
                 }),
+              existingEditResult,
             )
           : await thread.post({
               card,
@@ -345,15 +369,17 @@ function safeCardForPublication(
         markdown: text,
       };
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   attachmentMessage,
                 ),
               () => thread.post(attachmentMessage),
+              existingEditResult,
             )
           : await thread.post(attachmentMessage),
       );
@@ -372,7 +398,7 @@ function safeCardForPublication(
       };
       if (
         input.endpoint.provider === "slack" &&
-        !input.replaceProviderMessageId &&
+        !effectiveReplaceProviderMessageId &&
         !input.payload.card &&
         !input.payload.interactionId &&
         !input.publication.idempotencyKey.startsWith("control:") &&
@@ -389,25 +415,26 @@ function safeCardForPublication(
         );
       }
       return await attemptProviderPublication(async () =>
-        input.replaceProviderMessageId
+        effectiveReplaceProviderMessageId
           ? await editOrPostProviderPublication(
+              input.endpoint.provider,
               () =>
                 thread.adapter.editMessage(
                   thread.id,
-                  input.replaceProviderMessageId!,
+                  effectiveReplaceProviderMessageId,
                   fileMessage,
                 ),
               () => thread.post(fileMessage),
+              existingEditResult,
             )
           : await thread.post(fileMessage),
       );
     }
     if (
-      !input.replaceProviderMessageId &&
+      !effectiveReplaceProviderMessageId &&
       !input.payload.transportPart &&
       CAPABILITIES[input.endpoint.provider].nativeStreaming &&
       (input.endpoint.provider !== "telegram" ||
-        !input.conversation.isDirectMessage ||
         input.telegramDraftControl !== undefined) &&
       shouldStreamSafePublicationText(text)
     ) {
@@ -422,15 +449,17 @@ function safeCardForPublication(
       );
     }
     return await attemptProviderPublication(async () =>
-      input.replaceProviderMessageId
+      effectiveReplaceProviderMessageId
         ? await editOrPostProviderPublication(
+            input.endpoint.provider,
             () =>
               thread.adapter.editMessage(
                 thread.id,
-                input.replaceProviderMessageId!,
+                effectiveReplaceProviderMessageId,
                 { markdown: text },
               ),
             () => thread.post({ markdown: text }),
+            existingEditResult,
           )
         : await thread.post({ markdown: text }),
     );
