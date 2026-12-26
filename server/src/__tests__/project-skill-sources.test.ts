@@ -196,15 +196,15 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
     await db.update(projectSkillSources).set({ active: false, lastError: null });
   });
 
-  describe('deferred admission while another writer holds the company row', () => {
+  describe('deferred admission while another writer holds the import queue', () => {
     // Resolves "blocked" once any session waits on the holder's lock, so the
     // verdict does not depend on how fast the machine is.
-    async function withCompanyLocked<T>(lockedCompanyId: string, check: () => Promise<T>) {
+    async function withQueueLocked<T>(lockedCompanyId: string, check: () => Promise<T>) {
       let release!: () => void, locked!: (pid: number) => void;
       const held = new Promise<void>(resolve => { release = resolve; });
       const ready = new Promise<number>(resolve => { locked = resolve; });
       const holder = db.transaction(async tx => {
-        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, lockedCompanyId)).for('no key update');
+        await lockSkillImportQueue(tx as unknown as typeof db, lockedCompanyId);
         const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
         locked(pid);
         await held;
@@ -240,7 +240,7 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       await db.insert(projectSkillSources).values({ companyId: idleCompanyId, projectId: project!.id, workspaceId: row!.id,
         repositoryUrl: row!.repoUrl!, trackingRef: row!.defaultRef!, active: true });
 
-      expect(await withCompanyLocked(idleCompanyId, () => admitDeferredSkillImports(db, idleCompanyId, new Date()))).toBeUndefined();
+      expect(await withQueueLocked(idleCompanyId, () => admitDeferredSkillImports(db, idleCompanyId, new Date()))).toBeUndefined();
     });
 
     it('takes the lock and admits work waiting for capacity', async () => {
@@ -252,7 +252,7 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       const [waiting] = await db.insert(projectSkillSources).values({ companyId: busyCompanyId, projectId: project!.id, workspaceId: row!.id,
         repositoryUrl: row!.repoUrl!, trackingRef: row!.defaultRef!, active: false, lastError: SKILL_IMPORT_CAPACITY_WAIT }).returning();
 
-      expect(await withCompanyLocked(busyCompanyId, () => admitDeferredSkillImports(db, busyCompanyId, new Date()))).toBe('blocked');
+      expect(await withQueueLocked(busyCompanyId, () => admitDeferredSkillImports(db, busyCompanyId, new Date()))).toBe('blocked');
       const [saved] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.id, waiting!.id));
       expect(saved).toMatchObject({ active: true, lastError: null });
     });
