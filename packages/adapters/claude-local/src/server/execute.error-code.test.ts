@@ -69,6 +69,14 @@ function processResult(overrides: Partial<RunProcessResult>): RunProcessResult {
   };
 }
 
+const runArgs = (call: unknown[]) => call[3] as string[];
+
+function mockClaudeRun(result: RunProcessResult) {
+  runAdapterExecutionTargetProcess.mockImplementation(async (...call: unknown[]) =>
+    runArgs(call).includes("--version") ? processResult({ stdout: "2.1.284 (Claude Code)" }) : result,
+  );
+}
+
 describe("claude_local run error code", () => {
   let scratchDir: string;
   let workspaceDir: string;
@@ -108,7 +116,7 @@ describe("claude_local run error code", () => {
   }
 
   it("does not blame a login that a tool output mentioned when a background task was stopped", async () => {
-    runAdapterExecutionTargetProcess.mockResolvedValue(
+    mockClaudeRun(
       processResult({
         exitCode: 143,
         stdout: [toolOutputNamingUnauthorized, successResult].join("\n"),
@@ -123,7 +131,7 @@ describe("claude_local run error code", () => {
   });
 
   it("leaves a clean success without an error code", async () => {
-    runAdapterExecutionTargetProcess.mockResolvedValue(
+    mockClaudeRun(
       processResult({ stdout: [toolOutputNamingUnauthorized, successResult].join("\n") }),
     );
 
@@ -134,17 +142,18 @@ describe("claude_local run error code", () => {
   });
 
   it("does not end the run on a background task notification that arrives before the answer", async () => {
-    runAdapterExecutionTargetProcess.mockResolvedValue(processResult({}));
+    mockClaudeRun(processResult({}));
     await run();
 
-    const { hasTerminalResult } = runAdapterExecutionTargetProcess.mock.calls[0]![4].terminalResultCleanup;
+    const { hasTerminalResult } = runAdapterExecutionTargetProcess.mock.calls
+      .find((call) => !runArgs(call).includes("--version"))![4].terminalResultCleanup;
     const staleNotification = event({ type: "result", subtype: "success", num_turns: 0, result: "", origin: { kind: "task-notification" } });
     expect(hasTerminalResult({ stdout: successResult, stderr: "" })).toBe(true);
     expect(hasTerminalResult({ stdout: staleNotification, stderr: "" })).toBe(false);
   });
 
   it("keeps a real login failure ahead of a stopped background task", async () => {
-    runAdapterExecutionTargetProcess.mockResolvedValue(
+    mockClaudeRun(
       processResult({
         exitCode: 1,
         stdout: event({

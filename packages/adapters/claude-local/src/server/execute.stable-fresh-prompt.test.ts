@@ -14,11 +14,11 @@ const {
   ensureAdapterExecutionTargetCommandResolvable: vi.fn(async () => undefined),
   ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(async () => undefined),
   resolveAdapterExecutionTargetCommandForLogs: vi.fn(async () => "claude"),
-  runAdapterExecutionTargetProcess: vi.fn(async () => ({
+  runAdapterExecutionTargetProcess: vi.fn(async (...call: unknown[]) => ({
     exitCode: 0,
     signal: null,
     timedOut: false,
-    stdout: [
+    stdout: (call[3] as string[]).includes("--version") ? "2.1.284 (Claude Code)" : [
       JSON.stringify({ type: "system", subtype: "init", session_id: "11111111-2222-4333-8444-555555555555", model: "claude-sonnet" }),
       JSON.stringify({
         type: "assistant",
@@ -61,14 +61,16 @@ function userMessageContent(stdin: string): string {
   return user.message.content;
 }
 
-function spawnOptions(callIndex = 0): SpawnOptions {
-  const call = runAdapterExecutionTargetProcess.mock.calls[callIndex] as unknown as unknown[];
-  return call[4] as SpawnOptions;
+function promptRuns(): unknown[][] {
+  return runAdapterExecutionTargetProcess.mock.calls.filter((call) => !(call[3] as string[]).includes("--version"));
 }
 
-function spawnArgs(callIndex = 0): string[] {
-  const call = runAdapterExecutionTargetProcess.mock.calls[callIndex] as unknown as unknown[];
-  return call[3] as string[];
+function spawnOptions(): SpawnOptions {
+  return promptRuns()[0]![4] as SpawnOptions;
+}
+
+function spawnArgs(): string[] {
+  return promptRuns()[0]![3] as string[];
 }
 
 describe("claude_local stableFreshSessionPrompt", () => {
@@ -124,7 +126,7 @@ describe("claude_local stableFreshSessionPrompt", () => {
   it("leaves stdin and env untouched when the flag is off", async () => {
     await execute(buildContext({}) as never);
 
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
+    expect(promptRuns()).toHaveLength(1);
     const { stdin, env } = spawnOptions();
     expect(typeof stdin).toBe("string");
     expect(stdin).not.toContain("PAPERCLIP_WAKE_PROMPT_FILE");
@@ -142,7 +144,7 @@ describe("claude_local stableFreshSessionPrompt", () => {
 
     await execute(buildContext({ stableFreshSessionPrompt: true }) as never);
 
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
+    expect(promptRuns()).toHaveLength(1);
     const { stdin, env } = spawnOptions();
     expect(spawnArgs()).not.toContain("--resume");
     expect(stdin).toContain("PAPERCLIP_WAKE_PROMPT_FILE");
@@ -183,7 +185,7 @@ describe("claude_local stableFreshSessionPrompt", () => {
       buildContext({ resumeSessions: true, stableFreshSessionPrompt: true }, { sessionId: SESSION_ID }) as never,
     );
 
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
+    expect(promptRuns()).toHaveLength(1);
     expect(spawnArgs()).toContain("--resume");
     const { stdin, env } = spawnOptions();
     expect(stdin).toBe(baselineResumeStdin);

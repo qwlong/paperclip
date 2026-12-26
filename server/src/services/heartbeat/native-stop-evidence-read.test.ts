@@ -37,7 +37,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("native Stop evidence read
     try { evidence = await readNativeStopExecutionEvidence(db, company.id, id); }
     finally { capture.flush(); }
     expect(evidence!).toEqual({ id, companyId: company.id, nativeIssueId: issue.id, status: "cancelled", processPid: 123,
-      processGroupId: 456, resultJson: { nativeCancellation: receipt, cancelledByActorType: "user", cancelledByUserId: result.cancelledByUserId } });
+      processGroupId: 456, finishedAt: null, resultJson: { nativeCancellation: receipt, cancelledByActorType: "user", cancelledByUserId: result.cancelledByUserId } });
     expect(isAcknowledgedNativeStop(evidence!)).toBe(true);
     expect(events.at(-1)).toMatchObject({ completedQueries: 1, groups: 1 });
     expect(Number(events.at(-1)?.responseValueBytes)).toBeLessThan(2048);

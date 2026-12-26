@@ -73,7 +73,7 @@ function buildContext() {
       adapterConfig: {},
     },
     runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
-    config: { engine: "cli" },
+    config: { engine: "cli", resumeSessions: true },
     context: {},
     onLog: vi.fn(async () => {}),
   };

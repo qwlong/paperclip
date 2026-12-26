@@ -332,6 +332,18 @@ function claudeResultIndicatesAuthFailure(parsed: Record<string, unknown>): bool
   return extractClaudeErrorMessages(parsed).length > 0;
 }
 
+// The Claude CLI answers with a synthetic assistant message when it cannot reach
+// a model. No other stream event is the CLI's own text.
+function claudeSyntheticMessageLines(stdout: string): string[] {
+  return stdout.split(/\r?\n/).flatMap((line) => {
+    const event = parseJson(line.trim());
+    const message = parseObject(event?.message);
+    if (event?.type !== "assistant" || message.model !== "<synthetic>") return [];
+    const content = Array.isArray(message.content) ? message.content : [];
+    return content.map((block) => asString(parseObject(block).text, ""));
+  });
+}
+
 export function detectClaudeLoginRequired(input: {
   parsed: Record<string, unknown> | null;
   stdout: string;
@@ -345,7 +357,8 @@ export function detectClaudeLoginRequired(input: {
     ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
     : "";
   // Plain startup output and failed-run stderr can carry a CLI login prompt.
-  // JSON transcript records and diagnostics after success are not auth evidence.
+  // So can the CLI's synthetic message when the stream ends before its result.
+  // Other JSON records and diagnostics after success are not auth evidence.
   const isPlainLine = (line: string) => {
     try {
       JSON.parse(line);
@@ -355,7 +368,10 @@ export function detectClaudeLoginRequired(input: {
     }
   };
   const stdoutLines = parsed === null
-    ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
+    ? [
+        ...input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line)),
+        ...claudeSyntheticMessageLines(input.stdout),
+      ]
     : [];
   const stderrLines = parsed === null || terminalFailed
     ? input.stderr.split(/\r?\n/).filter(isPlainLine)

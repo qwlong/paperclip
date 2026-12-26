@@ -257,7 +257,7 @@ describe("claude remote execution", () => {
         workspaceRealization: { mode: "in_place" as const, authoritativeRoot: workspace, pathAliases: [], outboundRestorePaths: [] } },
       onLog: async () => {},
     };
-    const config = (home: string) => ({ engine: "cli", command: "claude", managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account", sessionIdentity: "selected-account-session" },
+    const config = (home: string) => ({ engine: "cli", command: "claude", resumeSessions: true, managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account", sessionIdentity: "selected-account-session" },
       env: { HOME: home, CLAUDE_CONFIG_DIR: home, CLAUDE_CODE_OAUTH_TOKEN: "fixture-token", ANTHROPIC_API_KEY: "" } });
     try {
       const first = await execute({ ...context, runId: "first", config: config(homes[0]!), runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: "task" } });
@@ -691,9 +691,9 @@ describe("claude remote execution", () => {
       },
     });
 
-    expect(runChildProcess).toHaveBeenCalledTimes(1);
-    const call = runChildProcess.mock.calls[0] as unknown as [string, string, string[]] | undefined;
-    expect(call?.[2]).not.toContain("--resume");
+    const promptRuns = runChildProcess.mock.calls.filter(call => !call[2].includes("--version"));
+    expect(promptRuns).toHaveLength(1);
+    expect(promptRuns[0]![2]).not.toContain("--resume");
     expect(logs.join("")).toContain("adapterConfig.resumeSessions is not enabled");
   });
 

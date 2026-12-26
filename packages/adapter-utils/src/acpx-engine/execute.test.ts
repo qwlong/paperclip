@@ -4758,7 +4758,7 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
           remoteExecutionIdentity: savedParams!.remoteExecution as Record<string, unknown>,
           additionalSourcesIdentity: [] as unknown as Record<string, unknown>, skillsIdentity, skillPromptInstructions: "",
           paperclipClaudeSettings: {
-            allow: [...(legacySettings ? legacyPermissions.allow : []), "Bash(curl:*)", "Bash(env:*)", "Bash(env)", `Bash(${remoteCwd}/scripts/paperclip-issue-update.sh:*)`, `Bash(${remoteCwd}/scripts/paperclip:*)`].sort(),
+            allow: [...(legacySettings ? legacyPermissions.allow : []), "Bash(curl:*)", "Bash(env:*)", "Bash(env)", `Bash(${remoteCwd}/skills/paperclip/scripts/paperclip-issue-update.sh:*)`, `Bash(${remoteCwd}/scripts/paperclip:*)`].sort(),
             additionalDirectories: [...(legacySettings ? legacyPermissions.additionalDirectories : []), stateDir, path.join(instanceRoot, "companies/company-1")].sort(),
             defaultMode: legacySettings ? "acceptEdits" : "default",
           },
