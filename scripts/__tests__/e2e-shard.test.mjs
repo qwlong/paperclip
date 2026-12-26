@@ -49,7 +49,7 @@ function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
   assert.match(
     caller,
-    /^\s+uses: qwlong\/paperclip\/\.github\/workflows\/pr-trusted\.yml@96eef3ffaf84f205b0d82a2336b43a06ceca6044\s*$/m,
+    /^\s+uses: qwlong\/paperclip\/\.github\/workflows\/pr-trusted\.yml@07944b8b25fb1ff6f8fd1727e8b2fdea02d1c772\s*$/m,
     "pr.yml must call the reviewed fork workflow at the pinned commit",
   );
   // Validate proposed workflow changes locally; CI executes the pinned fork version.
