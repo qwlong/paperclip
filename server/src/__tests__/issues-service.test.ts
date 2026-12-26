@@ -1345,6 +1345,23 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       expect((await svc.getById(issue.id))?.status).toBe("in_progress");
     });
 
+    it.each([
+      ["a native status decision closes over an agent's question", { lastStatusDecisionId: randomUUID() }, false],
+      ["the agent itself closes over the runtime's completion review", {}, true],
+    ] as const)("still rejects when %s", async (_case, patch, runtimeReview) => {
+      const { issue, agentId, cardId } = await seedAgentTaskWithCard({ kind: "request_confirmation" });
+      if (runtimeReview) {
+        await db.update(issueThreadInteractions).set({
+          idempotencyKey: `native-review:${randomUUID()}`,
+          payload: { version: 1, prompt: "Review", target: { type: "custom", key: "native_completion_review", revisionId: "1" } },
+        }).where(eq(issueThreadInteractions.id, cardId));
+      }
+
+      await expect(svc.update(issue.id, { ...patch, status: "done", actorAgentId: agentId })).rejects.toMatchObject({
+        details: { code: "pending_human_decision", interactionIds: [cardId] },
+      });
+    });
+
     it("lets the agent yield in_review while the card waits", async () => {
       const { issue, agentId, cardId } = await seedAgentTaskWithCard({ kind: "request_confirmation" });
 

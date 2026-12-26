@@ -14133,6 +14133,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             eq(issueThreadInteractions.issueId, id),
             eq(issueThreadInteractions.status, "pending"),
             activeIssueInteractionCondition(),
+            // A native status decision supersedes the review card the runtime
+            // raised itself for missing evidence; it asked no one's decision.
+            issueData.lastStatusDecisionId
+              ? sql`(${issueThreadInteractions.idempotencyKey} like 'native-review:%'
+                  and ${issueThreadInteractions.payload} #>> '{target,key}' = 'native_completion_review') is not true`
+              : undefined,
           ));
           if (pendingCards.length > 0) {
             throw conflict("This task has a pending decision card. Yield in_review and wait for the answer, or withdraw the card if it no longer applies, then close.", {
