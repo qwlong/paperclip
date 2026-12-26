@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   companies,
+  companySecrets,
+  applyPendingMigrations,
   createDb,
   activityLog,
   externalObjectMentions,
@@ -11,6 +14,7 @@ import {
   issues,
   plugins,
 } from "@paperclipai/db";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -24,9 +28,16 @@ import {
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { createGitHubExternalObjectProvider } from "../services/github-external-object-provider.js";
+import {
+  createGitHubExternalObjectProvider,
+  gitHubCredentialFingerprint,
+} from "../services/github-external-object-provider.js";
+import { createPullRequestMergeDetailsResolver } from "../services/github-pull-request-merge.js";
+import { createGitHubLinkPreviewProvider } from "../services/github-link-preview.js";
+import { secretService } from "../services/secrets.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -159,7 +170,7 @@ describe("GitHub external object provider", () => {
   }
 
   it("detects GitHub pull request and issue URLs before the generic fallback", async () => {
-    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { tokenProvider: () => null });
     const pr = canonicalizeExternalObjectUrl("https://github.com/Acme/App/pull/42?token=secret#discussion");
     const issue = canonicalizeExternalObjectUrl("https://github.com/Acme/App/issues/7");
     const other = canonicalizeExternalObjectUrl("https://example.com/Acme/App/pull/42");
@@ -222,7 +233,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s pull request snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -256,6 +267,38 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(result)).not.toContain("authorization");
   });
 
+  it("resolves a queued pull request snapshot when GraphQL reports a merge queue entry", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return response({ data: { repository: { pullRequest: { mergeQueueEntry: { state: "AWAITING_CHECKS" } } } } });
+      }
+      return response({ state: "open", draft: false, merged: false, title: "Queued PR", updated_at: "2026-04-24T01:02:03Z" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => "ghp_secret" });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      snapshot: expect.objectContaining({
+        statusKey: "queued",
+        statusLabel: "Queued",
+        statusIconKey: "git-merge-queue",
+        statusCategory: "waiting",
+        statusTone: "warning",
+        isTerminal: false,
+        data: expect.objectContaining({
+          inMergeQueue: true,
+          mergeQueueState: "AWAITING_CHECKS",
+        }),
+      }),
+    });
+  });
+
   it.each([
     [
       "open",
@@ -269,7 +312,7 @@ describe("GitHub external object provider", () => {
     ],
   ])("resolves a %s issue snapshot", async (_name, body, expected) => {
     const fetch = vi.fn(async () => response(body));
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "issue")!;
 
     const result = await resolver.resolve({
@@ -326,12 +369,12 @@ describe("GitHub external object provider", () => {
         status: 403,
         headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 120) },
       }),
-      { ok: false, liveness: "unreachable", errorCode: "github_rate_limited" },
+      { ok: false, liveness: "rate_limited", errorCode: "github_rate_limited" },
     ],
   ])("maps %s responses to provider-safe results", async (_name, githubResponse, expected) => {
     const provider = createGitHubExternalObjectProvider({} as any, {
       fetch: async () => githubResponse,
-      tokenProvider: null,
+      tokenProvider: () => null,
     });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
@@ -354,7 +397,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -394,7 +437,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
@@ -454,7 +497,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -480,7 +523,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -498,7 +541,7 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(result)).not.toContain("http");
   });
 
-  it("classifies a 404 as unreachable when the repository probe is rate-limited", async () => {
+  it("classifies a 404 as rate-limited when the repository probe is rate-limited", async () => {
     const fetch = vi.fn(async (url: string) => {
       if (url.endsWith("/repos/acme/app")) {
         return new Response("", {
@@ -508,7 +551,7 @@ describe("GitHub external object provider", () => {
       }
       return new Response("", { status: 404, headers: { etag: '"missing"' } });
     });
-    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: null });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
 
     const result = await resolver.resolve({
@@ -519,14 +562,188 @@ describe("GitHub external object provider", () => {
     expect(result).toEqual(
       expect.objectContaining({
         ok: false,
-        liveness: "unreachable",
-        errorCode: "github_repo_probe_failed",
+        liveness: "rate_limited",
+        errorCode: "github_rate_limited",
       }),
     );
     expect(result).not.toEqual(
       expect.objectContaining({ ok: false, liveness: "auth_required", errorCode: "github_repo_not_accessible" }),
     );
     expect(JSON.stringify(result)).not.toContain("http");
+  });
+
+  it("classifies an authenticated rate limit as rate-limited rather than unreachable", async () => {
+    const fetch = vi.fn(async () => new Response("", {
+      status: 403,
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 120) },
+    }));
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      tokenProvider: async () => "ghp_secret",
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ ok: false, liveness: "rate_limited", errorCode: "github_rate_limited" }),
+    );
+    expect(JSON.stringify(result)).not.toContain("ghp_secret");
+  });
+
+  it("classifies a 429 as rate-limited", async () => {
+    const fetch = vi.fn(async () => new Response("", {
+      status: 429,
+      headers: { "retry-after": "60" },
+    }));
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ ok: false, liveness: "rate_limited", errorCode: "github_rate_limited" }),
+    );
+  });
+
+  it("limits a server-environment token to public repositories and never fetches a private object", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/repos/acme/app")) return response({ private: true, full_name: "acme/app" });
+      return response({ state: "open", draft: false, merged: false, title: "Private PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "env-token", source: "server_env", secretName: null }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        ok: false,
+        liveness: "auth_required",
+        errorCode: "github_repo_requires_company_token",
+      }),
+    );
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining("/pulls/42"), expect.anything());
+    expect(JSON.stringify(result)).not.toContain("env-token");
+  });
+
+  it("fails closed when a server-environment token probe does not confirm the repository is public", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      // No `private` flag: public visibility is not positively confirmed.
+      if (url.endsWith("/repos/acme/app")) return response({ full_name: "acme/app" });
+      return response({ state: "open", draft: false, merged: false, title: "Unconfirmed PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "env-token", source: "server_env", secretName: null }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        ok: false,
+        liveness: "auth_required",
+        errorCode: "github_repo_requires_company_token",
+      }),
+    );
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining("/pulls/42"), expect.anything());
+    expect(JSON.stringify(result)).not.toContain("env-token");
+  });
+
+  it("uses a server-environment token to resolve a public repository", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/repos/acme/app")) return response({ private: false });
+      return response({ state: "open", draft: false, merged: false, title: "Public PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "env-token", source: "server_env", secretName: null }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(fetch).toHaveBeenCalledWith("https://api.github.com/repos/acme/app/pulls/42", expect.anything());
+  });
+
+  it("re-verifies public access for a server-environment token instead of reusing a cached verdict", async () => {
+    let repoPrivate = false;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/repos/acme/app")) return response({ private: repoPrivate });
+      return response({ state: "open", draft: false, merged: false, title: "acme/app PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "env-token", source: "server_env", secretName: null }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    // First refresh while the repository is public: the object resolves.
+    const publicResult = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+    expect(publicResult.ok).toBe(true);
+
+    // The repository becomes private inside the probe-cache TTL. The server token
+    // still has access, but this company did not authorize it, so the second object
+    // must not reuse the cached "public" verdict to read private details.
+    repoPrivate = true;
+    const privateResult = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/43", "pull_request"),
+    });
+
+    expect(privateResult).toEqual(
+      expect.objectContaining({
+        ok: false,
+        liveness: "auth_required",
+        errorCode: "github_repo_requires_company_token",
+      }),
+    );
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringContaining("/pulls/43"), expect.anything());
+    expect(JSON.stringify(privateResult)).not.toContain("env-token");
+  });
+
+  it("lets a company-scoped token resolve a private repository", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/repos/acme/app")) return response({ private: true });
+      return response({ state: "open", draft: false, merged: false, title: "Private PR" });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, {
+      fetch,
+      credentialProvider: async () => ({ token: "company-token", source: "company_secret", secretName: "GITHUB_TOKEN" }),
+    });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: githubObject("pull/42", "pull_request"),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(fetch).toHaveBeenCalledWith("https://api.github.com/repos/acme/app/pulls/42", expect.anything());
   });
 });
 
@@ -535,14 +752,16 @@ describeEmbeddedPostgres("externalObjectService", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-external-objects-");
-    db = createDb(tempDb.connectionString);
-  }, 20_000);
+    if (externalDatabaseUrl) await applyPendingMigrations(externalDatabaseUrl);
+    if (!externalDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-external-objects-");
+    db = createDb(externalDatabaseUrl ?? tempDb!.connectionString, { maxConnections: 6 });
+  }, 90_000);
 
   afterEach(async () => {
     await db.delete(activityLog);
     await db.delete(externalObjectMentions);
     await db.delete(externalObjects);
+    await db.delete(companySecrets);
     await db.delete(issueComments);
     await db.delete(issues);
     await db.delete(plugins);
@@ -551,8 +770,21 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
+
+  async function runRefreshWork(service: ReturnType<typeof externalObjectService>) {
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true,
+      onError: error => errors.push(error) });
+    try {
+      await service.registerRefreshWork(coordinator, () => true).ready;
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+    }
+  }
 
   async function createIssue(companyId = randomUUID()) {
     const issueId = randomUUID();
@@ -703,9 +935,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
     expect(object.nextRefreshAt).toBeInstanceOf(Date);
 
-    const refreshed = await svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    await runRefreshWork(svc);
 
-    expect(refreshed).toHaveLength(1);
+    expect((await db.select().from(externalObjects))[0]?.lastResolvedAt).toBeInstanceOf(Date);
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 
@@ -742,15 +974,13 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
-    const dueRefresh = svc.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const dueRefresh = runRefreshWork(svc);
     await resolverStarted;
     const manualRefresh = svc.refreshObject(object.id, { companyId, force: true });
     finishResolver();
 
-    const [dueResults, manualResult] = await Promise.all([dueRefresh, manualRefresh]);
+    const [, manualResult] = await Promise.all([dueRefresh, manualRefresh]);
 
-    expect(dueResults).toHaveLength(1);
-    expect(dueResults[0]?.refreshed).toBe(true);
     expect(manualResult.refreshed).toBe(true);
     expect(manualResult.object.statusLabel).toBe("Open");
     expect(resolve).toHaveBeenCalledTimes(1);
@@ -790,14 +1020,12 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await scheduledService.syncIssue(issueId);
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
-    const dueRefresh = scheduledService.refreshDueObjects(companyId, 50, new Date(Date.now() + 1_000));
+    const dueRefresh = runRefreshWork(scheduledService);
     await resolverStarted;
     const manualRefresh = await manualService.refreshObject(object.id, { companyId, force: true });
     finishResolver();
-    const dueResults = await dueRefresh;
+    await dueRefresh;
 
-    expect(dueResults).toHaveLength(1);
-    expect(dueResults[0]?.refreshed).toBe(true);
     expect(manualRefresh.refreshed).toBe(false);
     expect(manualRefresh.reason).toBe("refresh_in_progress");
     expect(manualRefresh.object).not.toHaveProperty("refreshToken");
@@ -853,7 +1081,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     const object = await db.select().from(externalObjects).then((rows) => rows[0]!);
     const claimedAt = new Date(Date.now() + 1_000);
 
-    const dueRefresh = scheduledService.refreshDueObjects(companyId, 50, claimedAt);
+    const dueRefresh = runRefreshWork(scheduledService);
     await resolverStarted;
     const replacementResult = await replacementService.refreshObject(object.id, {
       companyId,
@@ -861,11 +1089,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
       now: new Date(claimedAt.getTime() + 301_000),
     });
     finishResolver();
-    const dueResults = await dueRefresh;
+    await dueRefresh;
     const finalObject = await db.select().from(externalObjects).then((rows) => rows[0]!);
 
     expect(replacementResult.refreshed).toBe(true);
-    expect(dueResults[0]).toMatchObject({ refreshed: false, reason: "refresh_superseded" });
     expect(finalObject.statusLabel).toBe("Closed");
     expect(finalObject.refreshStartedAt).toBeNull();
     expect(finalObject.refreshToken).toBeNull();
@@ -899,9 +1126,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(active.issueId);
     await svc.syncIssue(paused.issueId);
 
-    const result = await svc.refreshDueObjectsForActiveCompanies(50, new Date(Date.now() + 1_000));
-
-    expect(result).toEqual({ companies: 1, checked: 1, refreshed: 1 });
+    await runRefreshWork(svc);
     expect(resolve).toHaveBeenCalledTimes(1);
     const rows = await db.select().from(externalObjects);
     const activeObject = rows.find((row) => row.companyId === active.companyId);
@@ -960,9 +1185,8 @@ describeEmbeddedPostgres("externalObjectService", () => {
       .set({ nextRefreshAt: new Date(0) })
       .where(eq(externalObjects.id, object.id));
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 
@@ -1005,7 +1229,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   it("re-checks previously frozen GitHub not-found objects so they can self-heal", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
     if (!canonical) throw new Error("expected canonical url");
     const inserted = await db.insert(externalObjects).values({
@@ -1046,9 +1270,10 @@ describeEmbeddedPostgres("externalObjectService", () => {
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
     expect(object.isTerminal).toBe(true);
 
-    const refreshed = await svc.refreshDueObjects(companyId);
-    expect(refreshed).toHaveLength(1);
-    expect(refreshed[0]?.refreshed).toBe(true);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
     const updated = await db.select().from(externalObjects).then((rows) => rows[0]!);
     expect(updated.statusLabel).toBe("Open");
@@ -1057,7 +1282,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   it("does not re-check probe-verified GitHub not-found objects (deleted references are terminal)", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
     if (!canonical) throw new Error("expected canonical url");
     await db.insert(externalObjects).values({
@@ -1094,14 +1319,16 @@ describeEmbeddedPostgres("externalObjectService", () => {
     };
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolver.resolve).not.toHaveBeenCalled();
   });
 
   it("does not re-check terminal objects that are not GitHub not-found verdicts", async () => {
-    const { companyId } = await createIssue();
+    const { companyId, issueId } = await createIssue();
     const canonical = canonicalizeExternalObjectUrl("https://github.com/acme/app/pull/42");
     if (!canonical) throw new Error("expected canonical url");
     await db.insert(externalObjects).values({
@@ -1137,9 +1364,11 @@ describeEmbeddedPostgres("externalObjectService", () => {
     };
     const svc = externalObjectService(db, { resolvers: [resolver], github: false });
 
-    const refreshed = await svc.refreshDueObjects(companyId);
+    const [linked] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    await db.insert(externalObjectMentions).values({ companyId, sourceIssueId: issueId,
+      sourceKind: "description", objectId: linked!.id });
+    await runRefreshWork(svc);
 
-    expect(refreshed).toEqual([]);
     expect(resolver.resolve).not.toHaveBeenCalled();
   });
 
@@ -1259,5 +1488,595 @@ describeEmbeddedPostgres("externalObjectService", () => {
       statusTone: "success",
       liveness: "fresh",
     });
+  });
+
+  it("persists, reuses, revalidates, and guards external_objects PR cache in real Postgres", async () => {
+    // Construction must not access database properties eagerly (supports offline preview proxies).
+    const noDatabase = new Proxy({}, {
+      get(_target, key) {
+        throw new Error(`Offline preview must not access database property ${String(key)}`);
+      },
+    }) as Parameters<typeof createPullRequestMergeDetailsResolver>[0];
+    expect(() => createPullRequestMergeDetailsResolver(noDatabase)).not.toThrow();
+
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "PR Cache Co",
+      issuePrefix: "PRC",
+    });
+    const companySecret = await secretService(db).create(companyId, {
+      name: "GITHUB_TOKEN",
+      value: "ghp_merge_cache_v1",
+      provider: "local_encrypted",
+    }, { userId: "test-user" });
+
+    const ref = { host: "github.com" as const, owner: "acme", repo: "web", number: 42 };
+    let mode: "open" | "not_modified" | "auth_required" | "rate_limited" | "merged" = "open";
+    let fetchCount = 0;
+    let onOpenFetchStarted: (() => Promise<void>) | null = null;
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/graphql")) {
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      fetchCount += 1;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (mode === "not_modified" && headers["if-none-match"] === 'W/"etag-open"') {
+        return new Response(null, { status: 304, headers: { etag: 'W/"etag-open"' } });
+      }
+      if (mode === "auth_required") {
+        return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+      }
+      if (mode === "rate_limited") {
+        return new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+          status: 403,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 120) },
+        });
+      }
+      if (mode === "merged") {
+        return new Response(JSON.stringify({
+          title: "Merged PR",
+          state: "closed",
+          draft: false,
+          merged: true,
+          merged_at: "2026-12-24T01:00:00Z",
+          head: { ref: "feat/cache", sha: "sha-merged" },
+          base: { ref: "master", repo: { private: false } },
+        }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-merged"' } });
+      }
+      if (onOpenFetchStarted) {
+        const hook = onOpenFetchStarted;
+        onOpenFetchStarted = null;
+        await hook();
+      }
+      return new Response(JSON.stringify({
+        title: "Open PR",
+        state: "open",
+        draft: false,
+        merged: false,
+        head: { ref: "feat/cache", sha: "sha-open" },
+        base: { ref: "master", repo: { private: false } },
+      }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-open"' } });
+    });
+
+    const resolveDetails = createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    });
+
+    // 1. Cold read fetches once and writes back to external_objects with credential fingerprint.
+    const first = await resolveDetails(companyId, ref);
+    expect(first).toMatchObject({ state: "open", workProductState: "open", headSha: "sha-open" });
+    expect(fetchCount).toBe(1);
+    const [saved] = await db.select().from(externalObjects).where(eq(externalObjects.companyId, companyId));
+    expect(saved).toMatchObject({
+      externalId: "acme/web#pull/42",
+      statusKey: "open",
+      etag: 'W/"etag-open"',
+      liveness: "fresh",
+    });
+    expect((saved!.data as Record<string, unknown>)._credentialSource).toBe("company_secret");
+    expect((saved!.data as Record<string, unknown>)._credentialFingerprint).toBe(gitHubCredentialFingerprint("ghp_merge_cache_v1"));
+
+    // Public/API payload serialization strips internal _-prefixed cache fields.
+    const [mentionIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Linked PR issue",
+      description: "https://github.com/acme/web/pull/42",
+      status: "in_progress",
+      priority: "medium",
+    }).returning();
+    const ghProvider = createGitHubExternalObjectProvider(db, { fetch: fetcher, rateLimitBackoff: new Map() });
+    const svc = externalObjectService(db, { detectors: [ghProvider.detector], resolvers: ghProvider.resolvers });
+    await svc.syncIssue(mentionIssue!.id);
+    const issuePayloads = await svc.listForIssue(mentionIssue!.id);
+    expect(issuePayloads).toHaveLength(1);
+    const payloadObject = issuePayloads[0]?.object;
+    expect(payloadObject).not.toBeNull();
+    expect(Object.keys((payloadObject?.data ?? {}) as Record<string, unknown>).some((k) => k.startsWith("_"))).toBe(false);
+
+    // 2. Warm read serves from external_objects with 0 GitHub fetches.
+    const warm = await resolveDetails(companyId, ref);
+    expect(warm).toMatchObject({ state: "open", headSha: "sha-open" });
+    expect(fetchCount).toBe(1);
+
+    // 3. Stale read sends If-None-Match and updates lastResolvedAt/nextRefreshAt on 304 without changing lastChangedAt.
+    const originalChangedAt = saved!.lastChangedAt;
+    await db.update(externalObjects)
+      .set({ nextRefreshAt: new Date(Date.now() - 60_000) })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "not_modified";
+    const touched = await resolveDetails(companyId, ref);
+    expect(touched).toMatchObject({ state: "open", headSha: "sha-open" });
+    expect(fetchCount).toBe(2);
+    const [after304] = await db.select().from(externalObjects).where(eq(externalObjects.id, saved!.id));
+    expect(after304!.nextRefreshAt!.getTime()).toBeGreaterThan(Date.now());
+    expect(after304!.lastChangedAt?.getTime()).toBe(originalChangedAt?.getTime());
+
+    // 4. auth_required fails closed instead of serving stale cache; rate_limited falls back to stale cache.
+    await db.update(externalObjects)
+      .set({ nextRefreshAt: new Date(Date.now() - 60_000) })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "auth_required";
+    expect(await resolveDetails(companyId, ref)).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    mode = "rate_limited";
+    expect(await resolveDetails(companyId, ref)).toMatchObject({ state: "open", headSha: "sha-open" });
+
+    // 5. Expired closed (unmerged) PR (>2h old) revalidates so reopened+merged PRs are detected.
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60_000);
+    await db.update(externalObjects)
+      .set({
+        statusKey: "closed",
+        isTerminal: true,
+        liveness: "fresh",
+        lastResolvedAt: threeHoursAgo,
+        nextRefreshAt: null,
+        data: {
+          merged: false,
+          draft: false,
+          headRef: "feat/cache",
+          headSha: "sha-closed",
+          _credentialSource: "company_secret",
+          _credentialFingerprint: gitHubCredentialFingerprint("ghp_merge_cache_v1"),
+        },
+      })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "merged";
+    const reopenedMerged = await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref);
+    expect(reopenedMerged).toMatchObject({ state: "merged", workProductState: "merged", headSha: "sha-merged" });
+
+    // 5a. Expired (>24h) merged PR revalidates against GitHub so lost token access fails closed.
+    await db.update(externalObjects)
+      .set({ lastResolvedAt: new Date(Date.now() - 25 * 60 * 60_000) })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "auth_required";
+    expect(await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref)).toEqual({ state: "unknown", headRef: null, headSha: null });
+    await db.update(externalObjects)
+      .set({ lastResolvedAt: new Date() })
+      .where(eq(externalObjects.id, saved!.id));
+
+    // 5b. Rotating company secret invalidates cached merged PR reuse and forces live verification.
+    await secretService(db).rotate(companySecret.id, { value: "ghp_merge_cache_v2" }, { userId: "test-user" });
+    mode = "auth_required";
+    const afterRotation = await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref);
+    expect(afterRotation).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    // 5c. A company without a company_secret never serves cached merged PR details without live verification.
+    const noSecretCompanyId = randomUUID();
+    await db.insert(companies).values({
+      id: noSecretCompanyId,
+      name: "No Secret Merge Co",
+      issuePrefix: "NSM",
+    });
+    await db.insert(externalObjects).values({
+      companyId: noSecretCompanyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/web#pull/42",
+      sanitizedCanonicalUrl: "https://github.com/acme/web/pull/42",
+      statusKey: "merged",
+      statusCategory: "succeeded",
+      statusTone: "success",
+      liveness: "fresh",
+      isTerminal: true,
+      lastResolvedAt: new Date(),
+      nextRefreshAt: null,
+      data: { merged: true, draft: false, headRef: "feat/cache", headSha: "sha-merged" },
+    });
+    const noSecretResult = await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(noSecretCompanyId, ref);
+    expect(noSecretResult).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    // 6. Late open read must not overwrite a newer merged row or clobber refreshToken.
+    await db.update(externalObjects)
+      .set({
+        statusKey: "open",
+        isTerminal: false,
+        liveness: "fresh",
+        nextRefreshAt: new Date(Date.now() - 60_000),
+        data: { merged: false, draft: false, headRef: "feat/cache", headSha: "sha-open" },
+      })
+      .where(eq(externalObjects.id, saved!.id));
+    mode = "open";
+    const activeWorkerToken = randomUUID();
+    onOpenFetchStarted = async () => {
+      await db.update(externalObjects)
+        .set({
+          statusKey: "merged",
+          isTerminal: true,
+          refreshToken: activeWorkerToken,
+          updatedAt: new Date(Date.now() + 5_000),
+          data: { merged: true, draft: false, headRef: "feat/cache", headSha: "sha-merged" },
+        })
+        .where(eq(externalObjects.id, saved!.id));
+    };
+    await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref);
+    const [protectedRow] = await db.select().from(externalObjects).where(eq(externalObjects.id, saved!.id));
+    expect(protectedRow).toMatchObject({
+      statusKey: "merged",
+      isTerminal: true,
+      refreshToken: activeWorkerToken,
+    });
+  });
+
+  it("coalesces concurrent default-mode PR lookups and isolates per-caller abort signals", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Coalesce Co",
+      issuePrefix: "COA",
+    });
+    await secretService(db).create(companyId, {
+      name: "GITHUB_TOKEN",
+      value: "ghp_coalesce_token",
+      provider: "local_encrypted",
+    }, { userId: "test-user" });
+
+    let releaseFetch!: () => void;
+    let notifyFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const fetcher = vi.fn(async () => {
+      notifyFetchStarted();
+      await fetchGate;
+      return new Response(JSON.stringify({
+        title: "Coalesced PR",
+        state: "closed",
+        draft: false,
+        merged: true,
+        merged_at: "2026-12-24T01:00:00Z",
+        head: { ref: "feat/coalesce", sha: "sha-coalesce" },
+        base: { ref: "master", repo: { private: true } },
+      }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-coalesce"' } });
+    });
+
+    const resolveDetails = createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    });
+    const ref = { host: "github.com" as const, owner: "acme", repo: "coalesce", number: 99 };
+    const caller1Abort = new AbortController();
+    const caller2Abort = new AbortController();
+
+    const firstPromise = resolveDetails(companyId, ref, caller1Abort.signal);
+    const secondPromise = resolveDetails(companyId, ref, caller2Abort.signal);
+
+    await fetchStarted;
+    caller1Abort.abort();
+    expect(await firstPromise).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    releaseFetch();
+    expect(await secondPromise).toMatchObject({
+      state: "merged",
+      workProductState: "merged",
+      headSha: "sha-coalesce",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores terminal merged state on 304 recovery and resolves done-issue PRs once without re-polling", async () => {
+    const companyId = randomUUID();
+    const doneIssueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Recovery Co",
+      issuePrefix: "REC",
+    });
+    await db.insert(issues).values({
+      id: doneIssueId,
+      companyId,
+      title: "Already done issue",
+      description: "https://github.com/acme/app/pull/77",
+      status: "done",
+      priority: "medium",
+    });
+
+    let pr77Calls = 0;
+    const provider = createGitHubExternalObjectProvider(db, {
+      credentialProvider: () => ({ token: "gho_test", source: "company_secret", secretName: null }),
+      fetch: vi.fn(async (url: string, init?: RequestInit) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (url.endsWith("/pulls/77")) {
+          pr77Calls += 1;
+          return new Response(JSON.stringify({
+            title: "Open PR on done issue",
+            state: "open",
+            draft: false,
+            merged: false,
+            user: { login: "alice" },
+          }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-77"' } });
+        }
+        if (url.endsWith("/pulls/88")) {
+          if (headers["if-none-match"] === 'W/"etag-88"') {
+            return new Response(null, { status: 304, headers: { etag: 'W/"etag-88"' } });
+          }
+          return new Response(JSON.stringify({ message: "Server Error" }), { status: 500 });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    });
+
+    const svc = externalObjectService(db, {
+      detectors: [provider.detector],
+      resolvers: provider.resolvers,
+    });
+    await svc.syncIssue(doneIssueId);
+
+    // Initial background sweep resolves the brand-new unresolved PR on the done issue once.
+    await runRefreshWork(svc);
+    expect(pr77Calls).toBe(1);
+
+    // Subsequent sweep skips the already-resolved open PR even when nextRefreshAt is due because its only mention is on a done issue.
+    await db.update(externalObjects)
+      .set({ nextRefreshAt: new Date(Date.now() - 1_000) })
+      .where(eq(externalObjects.companyId, companyId));
+    await runRefreshWork(svc);
+    expect(pr77Calls).toBe(1);
+
+    // Merged PR that hit a temporary error (isTerminal: false) restores isTerminal: true & nextRefreshAt: null on 304.
+    const [mergedRow] = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/app#pull/88",
+      sanitizedCanonicalUrl: "https://github.com/acme/app/pull/88",
+      statusKey: "merged",
+      statusLabel: "Merged",
+      statusCategory: "succeeded",
+      statusTone: "success",
+      liveness: "unreachable",
+      isTerminal: false,
+      etag: 'W/"etag-88"',
+      lastResolvedAt: new Date("2026-12-24T00:00:00Z"),
+      lastErrorAt: new Date("2026-12-24T01:00:00Z"),
+      nextRefreshAt: new Date(Date.now() - 1_000),
+      data: { merged: true, title: "Merged PR 88" },
+    }).returning();
+
+    const recovered = await svc.refreshObject(mergedRow!.id, { companyId, force: true });
+    expect(recovered.refreshed).toBe(true);
+    const [afterRecovery] = await db.select().from(externalObjects).where(eq(externalObjects.id, mergedRow!.id));
+    expect(afterRecovery).toMatchObject({
+      liveness: "fresh",
+      isTerminal: true,
+      nextRefreshAt: null,
+      lastErrorCode: null,
+    });
+  });
+
+  it("enforces fail-closed credential visibility and closed-PR expiry when link previews reuse external_objects", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Link Preview Cache Co",
+      issuePrefix: "LPC",
+    });
+
+    const targetPrivate = {
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/private-repo#10",
+      canonicalUrl: "https://github.com/acme/private-repo/pull/10",
+    };
+    const targetPublic = {
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/public-repo#11",
+      canonicalUrl: "https://github.com/acme/public-repo/pull/11",
+    };
+    const targetClosedExpired = {
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/public-repo#12",
+      canonicalUrl: "https://github.com/acme/public-repo/pull/12",
+    };
+
+    await db.insert(externalObjects).values([
+      {
+        companyId,
+        providerKey: "github",
+        objectType: "pull_request",
+        externalId: "acme/private-repo#pull/10",
+        sanitizedCanonicalUrl: targetPrivate.canonicalUrl,
+        statusKey: "merged",
+        statusCategory: "succeeded",
+        statusTone: "success",
+        liveness: "fresh",
+        isTerminal: true,
+        lastResolvedAt: new Date(),
+        nextRefreshAt: null,
+        data: { title: "Secret PR", state: "closed", merged: true, repoPrivate: true, authorLogin: "sec" },
+      },
+      {
+        companyId,
+        providerKey: "github",
+        objectType: "pull_request",
+        externalId: "acme/public-repo#pull/11",
+        sanitizedCanonicalUrl: targetPublic.canonicalUrl,
+        statusKey: "merged",
+        statusCategory: "succeeded",
+        statusTone: "success",
+        liveness: "fresh",
+        isTerminal: true,
+        lastResolvedAt: new Date(),
+        nextRefreshAt: null,
+        data: { title: "Public Merged PR", state: "closed", merged: true, repoPrivate: false, authorLogin: "pub" },
+      },
+      {
+        companyId,
+        providerKey: "github",
+        objectType: "pull_request",
+        externalId: "acme/public-repo#pull/12",
+        sanitizedCanonicalUrl: targetClosedExpired.canonicalUrl,
+        statusKey: "closed",
+        statusCategory: "closed",
+        statusTone: "muted",
+        liveness: "fresh",
+        isTerminal: true,
+        lastResolvedAt: new Date(Date.now() - 3 * 60 * 60_000),
+        nextRefreshAt: null,
+        data: { title: "Stale Closed PR", state: "closed", merged: false, repoPrivate: false, authorLogin: "pub" },
+      },
+    ]);
+
+    const prevGithubToken = process.env.GITHUB_TOKEN;
+    const prevGhToken = process.env.GH_TOKEN;
+    const prevGithubPat = process.env.GITHUB_PAT;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    delete process.env.GITHUB_PAT;
+
+    try {
+      const fetcher = vi.fn(async (url: string) => {
+        if (url.endsWith("/pulls/12")) {
+          return Response.json({ title: "Reopened And Merged PR", state: "closed", merged: true, user: { login: "pub" } });
+        }
+        return new Response(null, { status: 404 });
+      });
+
+      const scope = { companyId, userId: null };
+
+      // 1. With null credential: neither private nor cached public PRs bypass live visibility checks.
+      const unauthProvider = createGitHubLinkPreviewProvider(db, { fetch: fetcher });
+      const privateUnauth = await unauthProvider.resolve(targetPrivate, scope, new AbortController().signal);
+      expect(privateUnauth.preview).toBeNull();
+      expect(fetcher).toHaveBeenCalled();
+
+      fetcher.mockClear();
+      const publicUnauth = await unauthProvider.resolve(targetPublic, scope, new AbortController().signal);
+      expect(publicUnauth.preview).toBeNull();
+      expect(fetcher).toHaveBeenCalled();
+
+      // 2. With company_secret: merged PR is served from cache (0 GitHub fetches) and expired closed PR (>2h old) revalidates.
+      const companyWithSecretId = randomUUID();
+      await db.insert(companies).values({
+        id: companyWithSecretId,
+        name: "Link Preview Secret Co",
+        issuePrefix: "LPS",
+      });
+      await db.insert(externalObjects).values([
+        {
+          companyId: companyWithSecretId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "acme/private-repo#pull/10",
+          sanitizedCanonicalUrl: targetPrivate.canonicalUrl,
+          statusKey: "merged",
+          statusCategory: "succeeded",
+          statusTone: "success",
+          liveness: "fresh",
+          isTerminal: true,
+          lastResolvedAt: new Date(),
+          nextRefreshAt: null,
+          data: {
+            title: "Secret PR",
+            state: "closed",
+            merged: true,
+            authorLogin: "sec",
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+          },
+        },
+        {
+          companyId: companyWithSecretId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "acme/public-repo#pull/12",
+          sanitizedCanonicalUrl: targetClosedExpired.canonicalUrl,
+          statusKey: "closed",
+          statusCategory: "closed",
+          statusTone: "muted",
+          liveness: "fresh",
+          isTerminal: true,
+          lastResolvedAt: new Date(Date.now() - 3 * 60 * 60_000),
+          nextRefreshAt: null,
+          data: {
+            title: "Stale Closed PR",
+            state: "closed",
+            merged: false,
+            authorLogin: "pub",
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+          },
+        },
+      ]);
+      const lpSecret = await secretService(db).create(companyWithSecretId, {
+        name: "GITHUB_TOKEN",
+        value: "ghp_company_secret_value",
+        provider: "local_encrypted",
+      }, { userId: "test-user" });
+      fetcher.mockClear();
+      const companyProvider = createGitHubLinkPreviewProvider(db, { fetch: fetcher });
+      const privateWithCompanySecret = await companyProvider.resolve(
+        targetPrivate,
+        { companyId: companyWithSecretId, userId: null },
+        new AbortController().signal,
+      );
+      expect(privateWithCompanySecret.preview).toMatchObject({ title: "Secret PR", state: "merged" });
+      expect(privateWithCompanySecret.maxAgeMs).toBe(24 * 60 * 60_000);
+      expect(fetcher).not.toHaveBeenCalled();
+
+      const closedResult = await companyProvider.resolve(
+        targetClosedExpired,
+        { companyId: companyWithSecretId, userId: null },
+        new AbortController().signal,
+      );
+      expect(closedResult.preview).toMatchObject({ title: "Reopened And Merged PR", state: "merged" });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // 3. Rotating the company secret invalidates cached private PR previews and forces live revalidation.
+      await secretService(db).rotate(lpSecret.id, { value: "ghp_company_secret_rotated" }, { userId: "test-user" });
+      fetcher.mockClear();
+      const afterRotation = await companyProvider.resolve(
+        targetPrivate,
+        { companyId: companyWithSecretId, userId: null },
+        new AbortController().signal,
+      );
+      expect(afterRotation.preview).toBeNull();
+      expect(fetcher).toHaveBeenCalled();
+    } finally {
+      if (prevGithubToken !== undefined) process.env.GITHUB_TOKEN = prevGithubToken;
+      if (prevGhToken !== undefined) process.env.GH_TOKEN = prevGhToken;
+      if (prevGithubPat !== undefined) process.env.GITHUB_PAT = prevGithubPat;
+    }
   });
 });

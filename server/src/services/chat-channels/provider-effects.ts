@@ -1,3 +1,5 @@
+import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
+import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
 import { createTelegramCallbackNoticeAuthority } from "./telegram/callback-notices.js";
 
 import { slackThreadChannelId } from "./slack/messages.js";
@@ -244,11 +246,12 @@ export function createProviderEffects(db: Db, options: ProviderEffectsOptions) {
       0,
       MAX_ERROR_TEXT,
     );
-    const retryable = input.disposition.kind === "retry";
     const retryAt =
-      input.disposition.kind === "retry"
+      input.disposition.kind === "retry" &&
+      (input.disposition.providerRateLimit === true || input.attempt < 5)
         ? new Date(Date.now() + input.disposition.retryAfterMs)
         : null;
+    const retryable = retryAt !== null;
     let invalidateCurrentRuntime = false;
     const finalized = await db.transaction(async (tx) => {
       // Admission locks the endpoint before its delivery. Keep that order
@@ -316,6 +319,7 @@ export function createProviderEffects(db: Db, options: ProviderEffectsOptions) {
           );
       }
       if (input.disposition.kind === "endpoint_attention" && currentEndpoint) {
+        await notifyChatEndpointConfiguration(tx, currentEndpoint);
         await tx
           .update(chatEndpoints)
           .set({
@@ -325,12 +329,11 @@ export function createProviderEffects(db: Db, options: ProviderEffectsOptions) {
             updatedAt: new Date(),
           })
           .where(eq(chatEndpoints.id, currentEndpoint.id));
+        await notifyChatConnectionHealth(tx, currentEndpoint);
         await tx
           .update(toolConnections)
           .set({
-            status: "disabled",
-            enabled: false,
-            healthStatus: "degraded",
+            healthStatus: "failed",
             healthMessage: "Provider credentials or permissions need attention",
             lastError: failure,
             healthCheckedAt: new Date(),

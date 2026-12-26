@@ -83,7 +83,9 @@ describeEmbeddedPostgres("periodic deferred-wake scans skip finished issues", ()
 
   async function scanTouches(issueStatus: string, queue: Queue) {
     const { companyId, wakeId } = await seed(issueStatus, queue);
-    await heartbeatService(db).resumeQueuedRuns();
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
     const wakes = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId));

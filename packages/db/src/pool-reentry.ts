@@ -36,7 +36,7 @@ function callSite(): string {
   Error.stackTraceLimit = limit;
   const frames = stack.split("\n").slice(1);
   const applicationFrames = frames.filter(frame => !frame.includes("node_modules") && !frame.includes("node:")
-    && !frame.includes("pool-reentry.ts"));
+    && !frame.includes("pool-reentry.ts") && !frame.includes("drizzle-driver-prepare.ts"));
   return (applicationFrames.length ? applicationFrames : frames).slice(0, 12).join("\n");
 }
 
@@ -62,7 +62,8 @@ export function detectPoolReentry<T extends Transactional>(db: T, client: RootCl
       try {
         return await transaction.call(this, (tx: unknown) => {
           state.open = true;
-          return callback(tx);
+          // Settlement and after-commit callbacks legitimately use the root client.
+          return Promise.resolve(callback(tx)).finally(() => { state.open = false; });
         }, ...options);
       } finally { state.open = false; }
     });

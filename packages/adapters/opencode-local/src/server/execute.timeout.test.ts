@@ -21,6 +21,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) =>
   runAdapterExecutionTargetProcess: mocks.process,
 }));
 import { execute } from "./execute.js";
+import { prepareAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 
 const rawOutput = "private-output-canary";
 const rawError = "<html>504 Gateway Time-out private-provider-token-canary</html>";
@@ -28,6 +29,18 @@ const failed: RunProcessResult = {
   timedOut: true, exitCode: null, signal: null, stdout: rawOutput, stderr: rawError,
   pid: null, startedAt: "2020-01-01T00:00:00.000Z", durationMs: 100,
 };
+
+const streamingSessionCapabilities = {
+  reusableLeases: true,
+  nativeSyncIn: true,
+  nativeSyncOut: true,
+  persistentProcessSessions: true,
+  independentControlCommands: true,
+  incrementalSessionOutput: true,
+  concurrentSyncOperations: false,
+  duplexCommandStream: false,
+  runnerWebSocketIngress: false,
+} as const;
 
 describe("OpenCode timeout reporting", () => {
   let dir: string;
@@ -49,7 +62,15 @@ describe("OpenCode timeout reporting", () => {
     config: { command: "opencode", model: "openai/fixture", cwd: dir, timeoutSec,
       env: { OPENCODE_ALLOW_ALL_MODELS: "1" } },
     context: {}, onLog: async () => {},
-    ...(remote ? { executionTarget: { kind: "remote", transport: "sandbox", providerKey: "daytona", remoteCwd: "/workspace" } } : {}),
+    ...(remote ? {
+      executionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "fixture-sandbox",
+        remoteCwd: "/workspace",
+        effectiveCapabilities: streamingSessionCapabilities,
+      },
+    } : {}),
   });
 
   it.each([
@@ -80,6 +101,21 @@ describe("OpenCode timeout reporting", () => {
     expect(mocks.stop).toHaveBeenCalledTimes(1);
   });
 
+  it("uploads the sandbox shell plugin and launches with its remote config home", async () => {
+    vi.mocked(prepareAdapterExecutionTargetRuntime).mockImplementationOnce(async (input) => {
+      const asset = input.assets?.find(asset => asset.key === "xdgConfig");
+      expect(asset).toBeDefined();
+      const plugins = await fs.readdir(path.join(asset!.localDir, "opencode", "plugins"));
+      expect(plugins).toHaveLength(1);
+      return { target: input.target!, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null,
+        runtimeRootDir: "/workspace/runtime", workspaceRemoteDir: "/workspace",
+        assetDirs: { xdgConfig: "/workspace/runtime/config" }, restoreWorkspace: mocks.restore };
+    });
+    await execute(context(0));
+    expect(mocks.process.mock.calls[0]![4].env.XDG_CONFIG_HOME).toBe("/workspace/runtime/config");
+    expect(mocks.process.mock.calls[0]![4].env).not.toHaveProperty("BASH_ENV");
+  });
+
   it("runs the sandbox CLI through the actual process seam with session dispatch and incremental output", async () => {
     const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>("@paperclipai/adapter-utils/execution-target");
     mocks.process.mockImplementation(actual.runAdapterExecutionTargetProcess);
@@ -96,7 +132,14 @@ describe("OpenCode timeout reporting", () => {
     };
     const ctx = context(0);
     ctx.onLog = logs;
-    ctx.executionTarget = { kind: "remote", transport: "sandbox", providerKey: "daytona", remoteCwd: "/workspace", runner };
+    ctx.executionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "fixture-streaming-sandbox",
+      remoteCwd: "/workspace",
+      effectiveCapabilities: streamingSessionCapabilities,
+      runner,
+    };
     const result = await execute(ctx);
     expect(result).toMatchObject({ timedOut: false, exitCode: 0, errorMessage: null,
       resultJson: { stdout: "streamed fixture output", adapterExecutionTimeout: { timeoutSec: 14400, source: "sandbox_default" } } });
@@ -107,9 +150,19 @@ describe("OpenCode timeout reporting", () => {
     expect(mocks.stop).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps other sandbox providers on their existing command path", async () => {
+  it.each([
+    ["absent effectiveCapabilities", undefined],
+    ["incrementalSessionOutput disabled", { ...streamingSessionCapabilities, incrementalSessionOutput: false }],
+    ["persistentProcessSessions disabled", { ...streamingSessionCapabilities, persistentProcessSessions: false }],
+  ])("keeps sandbox providers without streaming session capabilities on the one-shot path (%s)", async (_label, effectiveCapabilities) => {
     const ctx = context(12);
-    ctx.executionTarget = { kind: "remote", transport: "sandbox", providerKey: "fixture-provider", remoteCwd: "/workspace" };
+    ctx.executionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd: "/workspace",
+      ...(effectiveCapabilities ? { effectiveCapabilities } : {}),
+    };
     await execute(ctx);
     expect(mocks.process.mock.calls[0]![4]).not.toHaveProperty("useSession");
   });

@@ -1,3 +1,6 @@
+import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
+import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -16,6 +19,7 @@ import {
   issueWorkProducts,
   issues,
   joinRequests,
+  teams,
 } from "@paperclipai/db";
 import type {
   AttentionItem,
@@ -25,13 +29,15 @@ import type {
   DecisionQueueSeedRule,
   DecisionTriage,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { inUuidArray } from "../database-id-filter.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
+import { logActivitiesBatch, logActivity } from "./activity-log.js";
 import {
   authorizationService,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
+import { getEffectiveActorTeamIds } from "./authorization-read-scope.js";
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
@@ -41,6 +47,14 @@ export type DecisionMutationActor = {
   runId: string | null;
   agentApiKeyId: string | null;
   responsibleUserId: string | null;
+};
+
+export type DecisionQueueSeedSource = {
+  sourceKind: AttentionSourceKind;
+  sourceId: string;
+  issueId: string | null;
+  isPlanTarget?: boolean;
+  interactionKind?: string;
 };
 
 type SeedDefinition = {
@@ -74,7 +88,7 @@ export const DECISION_QUEUE_SEEDS: readonly SeedDefinition[] = [
   {
     key: "questions",
     title: "Questions",
-    description: "Structured questions waiting for a board response.",
+    description: "Structured questions waiting for a user response.",
     rules: [{
       key: "ask-user-questions",
       signal: "ask_user_questions",
@@ -131,6 +145,8 @@ function toQueue(row: typeof decisionQueues.$inferSelect, itemCount: number): De
     key: row.key,
     title: row.title,
     description: row.description ?? null,
+    ownerTeamId: row.ownerTeamId ?? null,
+    visibility: (row.visibility as "open" | "private") ?? "open",
     createdByType: row.createdByType as DecisionQueue["createdByType"],
     createdByAgentId: row.createdByAgentId ?? null,
     createdByUserId: row.createdByUserId ?? null,
@@ -367,6 +383,41 @@ export function decisionQueueService(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  async function assertValidOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+    if (!ownerTeamId) return;
+    const [teamRow] = await db
+      .select({ id: teams.id })
+      .from(teams)
+      .where(and(eq(teams.companyId, companyId), eq(teams.id, ownerTeamId), isNull(teams.archivedAt)))
+      .limit(1);
+    if (!teamRow) throw unprocessable("Owner team not found in company");
+  }
+
+  async function canActorAccessQueue(
+    companyId: string,
+    queue: Pick<typeof decisionQueues.$inferSelect, "visibility" | "ownerTeamId" | "createdByUserId" | "createdByAgentId">,
+    authActor: AuthorizationActor,
+  ): Promise<boolean> {
+    if (queue.visibility !== "private") return true;
+    if (queue.ownerTeamId) {
+      const teamIds = await getEffectiveActorTeamIds(db, companyId, authActor);
+      return teamIds.includes(queue.ownerTeamId);
+    }
+    if (authActor.type === "agent" && authActor.agentId) {
+      return queue.createdByAgentId === authActor.agentId;
+    }
+    if (authActor.type === "board" && authActor.userId) {
+      return queue.createdByUserId === authActor.userId;
+    }
+    return false;
+  }
+
+  async function lockQueue(database: Db, companyId: string, id: string) {
+    const [queue] = await database.select({ id: decisionQueues.id }).from(decisionQueues)
+      .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.id, id))).for("update");
+    if (!queue) throw notFound("Decision queue not found");
+  }
+
   async function visibleItems(companyId: string, queueId: string, authActor: AuthorizationActor) {
     const rows = await db.select().from(decisionQueueItems)
       .where(and(eq(decisionQueueItems.companyId, companyId), eq(decisionQueueItems.queueId, queueId)))
@@ -380,23 +431,139 @@ export function decisionQueueService(db: Db) {
     return visible;
   }
 
+  async function materializeSeedSources(companyId: string, items: DecisionQueueSeedSource[]) {
+    if (items.length === 0) return;
+    const issueIds = [...new Set(items.map(item => item.issueId).filter((id): id is string => Boolean(id)))];
+    const prIssueIds = new Set(issueIds.length === 0 ? [] : await db
+      .select({ issueId: issueWorkProducts.issueId })
+      .from(issueWorkProducts)
+      .where(and(
+        pullRequestSeedProductCondition(companyId),
+        inUuidArray(issueWorkProducts.issueId, issueIds),
+      )).then((rows) => rows.map((row) => row.issueId)));
+
+    const matches = new Map<string, DecisionQueueSeedSource[]>();
+    for (const item of items) {
+      if (prIssueIds.has(item.issueId ?? "")) {
+        matches.set("prs", [...(matches.get("prs") ?? []), item]);
+      }
+      if (item.sourceKind === "issue_thread_interaction" && item.isPlanTarget === true) {
+        matches.set("plans", [...(matches.get("plans") ?? []), item]);
+      }
+      if (item.sourceKind === "issue_thread_interaction" && item.interactionKind === "ask_user_questions") {
+        matches.set("questions", [...(matches.get("questions") ?? []), item]);
+      }
+    }
+
+    for (const seed of DECISION_QUEUE_SEEDS) {
+      const matchingItems = matches.get(seed.key) ?? [];
+      if (matchingItems.length === 0) continue;
+      await db.transaction(async (tx) => {
+        const txDb = tx as unknown as Db;
+        const insertedQueue = await txDb.insert(decisionQueues).values({
+          companyId,
+          key: seed.key,
+          title: seed.title,
+          description: seed.description,
+          createdByType: "system",
+          seedRules: seed.rules,
+          seedRulesEnabled: true,
+        }).onConflictDoNothing({ target: [decisionQueues.companyId, decisionQueues.key] }).returning();
+        const queue = insertedQueue[0] ?? await txDb.select().from(decisionQueues)
+          .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.key, seed.key)))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        if (!queue || !queue.seedRulesEnabled) return;
+        if (insertedQueue[0]) {
+          await txDb.insert(decisionTriageEvents).values({
+            companyId,
+            queueId: queue.id,
+            action: "queue.seeded",
+            ...eventActorColumns(SYSTEM_ACTOR),
+            details: { key: seed.key, rules: seed.rules.map((rule) => rule.key) },
+          });
+          await recordActivity(txDb, SYSTEM_ACTOR, {
+            companyId,
+            action: "decision_queue.seeded",
+            entityType: "decision_queue",
+            entityId: queue.id,
+            details: { key: seed.key },
+          });
+        }
+        let insertedAnyItem = false;
+        for (let offset = 0; offset < matchingItems.length; offset += 500) {
+          const inserted = await txDb.insert(decisionQueueItems).values(matchingItems.slice(offset, offset + 500).map(item => ({
+            companyId,
+            queueId: queue.id,
+            sourceKind: item.sourceKind,
+            sourceId: item.sourceId,
+            addedByType: "system",
+          }))).onConflictDoNothing({
+            target: [decisionQueueItems.queueId, decisionQueueItems.sourceKind, decisionQueueItems.sourceId],
+          }).returning();
+          if (inserted.length === 0) continue;
+          insertedAnyItem = true;
+          await txDb.insert(decisionTriageEvents).values(
+            inserted.map((item) => ({
+              companyId,
+              queueId: queue.id,
+              sourceKind: item.sourceKind,
+              sourceId: item.sourceId,
+              action: "queue_item.seeded",
+              ...eventActorColumns(SYSTEM_ACTOR),
+              details: { seedKey: seed.key },
+            })),
+          );
+          await logActivitiesBatch(
+            txDb,
+            inserted.map((item) => ({
+              companyId,
+              actorType: SYSTEM_ACTOR.actorType,
+              actorId: SYSTEM_ACTOR.actorId,
+              agentId: SYSTEM_ACTOR.agentId,
+              runId: SYSTEM_ACTOR.runId,
+              agentApiKeyId: SYSTEM_ACTOR.agentApiKeyId,
+              responsibleUserIdOverride: SYSTEM_ACTOR.responsibleUserId,
+              action: "decision_queue_item.seeded",
+              entityType: "decision_queue",
+              entityId: queue.id,
+              details: { sourceKind: item.sourceKind, sourceId: item.sourceId, seedKey: seed.key },
+            })),
+          );
+        }
+        if (insertedAnyItem) {
+          await txDb.update(decisionQueues).set({ updatedAt: new Date() })
+            .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.id, queue.id)));
+        }
+      });
+    }
+  }
+
   return {
+    getByKey: getQueue,
+
     create: async (input: {
       companyId: string;
       key: string;
       title: string;
       description?: string | null;
+      ownerTeamId?: string | null;
+      visibility?: "open" | "private";
       retentionDays?: number | null;
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
     }) => {
+      await assertValidOwnerTeam(input.companyId, input.ownerTeamId);
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        if (input.key === "prs") await notifyApprovalQueueWork(txDb, input.companyId);
         const inserted = await txDb.insert(decisionQueues).values({
           companyId: input.companyId,
           key: input.key,
           title: input.title,
           description: input.description ?? null,
+          ownerTeamId: input.ownerTeamId ?? null,
+          visibility: input.visibility ?? "open",
           retentionDays: input.retentionDays ?? null,
           ...creatorColumns(input.actor),
         }).onConflictDoNothing({ target: [decisionQueues.companyId, decisionQueues.key] }).returning();
@@ -422,18 +589,27 @@ export function decisionQueueService(db: Db) {
         }
         return { row, created: Boolean(inserted[0]) };
       });
+      if (!result.created) {
+        const accessible = await canActorAccessQueue(input.companyId, result.row, input.authActor);
+        if (!accessible) {
+          throw conflict("A decision queue with this key already exists");
+        }
+      }
       const itemCount = result.created
         ? 0
         : (await visibleItems(input.companyId, result.row.id, input.authActor)).length;
       return { queue: toQueue(result.row, itemCount), created: result.created };
     },
 
-    list: async (companyId: string, authActor: AuthorizationActor) => {
+    list: async (companyId: string, authActor: AuthorizationActor, options?: { breakGlass?: boolean }) => {
       const rows = await db.select().from(decisionQueues)
         .where(eq(decisionQueues.companyId, companyId))
         .orderBy(desc(decisionQueues.updatedAt), desc(decisionQueues.id));
       const result: DecisionQueue[] = [];
       for (const row of rows) {
+        if (!options?.breakGlass && !(await canActorAccessQueue(companyId, row, authActor))) {
+          continue;
+        }
         const items = await visibleItems(companyId, row.id, authActor);
         result.push(toQueue(row, items.length));
       }
@@ -443,12 +619,27 @@ export function decisionQueueService(db: Db) {
     update: async (input: {
       companyId: string;
       key: string;
-      patch: { title?: string; description?: string | null; retentionDays?: number | null; seedRulesEnabled?: boolean };
+      patch: {
+        title?: string;
+        description?: string | null;
+        ownerTeamId?: string | null;
+        visibility?: "open" | "private";
+        retentionDays?: number | null;
+        seedRulesEnabled?: boolean;
+      };
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
+      breakGlass?: boolean;
     }) => {
+      const existing = await getQueue(input.companyId, input.key);
+      if (!existing) throw notFound("Decision queue not found");
+      if (!input.breakGlass && !(await canActorAccessQueue(input.companyId, existing, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
+      await assertValidOwnerTeam(input.companyId, input.patch.ownerTeamId);
       const row = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        if (input.key === "prs") await notifyApprovalQueueWork(txDb, input.companyId);
         const updated = await txDb.update(decisionQueues).set({ ...input.patch, updatedAt: new Date() })
           .where(and(eq(decisionQueues.companyId, input.companyId), eq(decisionQueues.key, input.key)))
           .returning().then((rows) => rows[0] ?? null);
@@ -472,9 +663,17 @@ export function decisionQueueService(db: Db) {
       return toQueue(row, (await visibleItems(input.companyId, row.id, input.authActor)).length);
     },
 
-    listItems: async (companyId: string, key: string, authActor: AuthorizationActor) => {
+    listItems: async (
+      companyId: string,
+      key: string,
+      authActor: AuthorizationActor,
+      options?: { breakGlass?: boolean },
+    ) => {
       const queue = await getQueue(companyId, key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!options?.breakGlass && !(await canActorAccessQueue(companyId, queue, authActor))) {
+        throw notFound("Decision queue not found");
+      }
       return visibleItems(companyId, queue.id, authActor);
     },
 
@@ -485,12 +684,17 @@ export function decisionQueueService(db: Db) {
       sourceId: string;
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
+      breakGlass?: boolean;
     }) => {
       const queue = await getQueue(input.companyId, input.key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!input.breakGlass && !(await canActorAccessQueue(input.companyId, queue, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
       return db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        await lockQueue(txDb, input.companyId, queue.id);
         const inserted = await txDb.insert(decisionQueueItems).values({
           companyId: input.companyId,
           queueId: queue.id,
@@ -538,9 +742,13 @@ export function decisionQueueService(db: Db) {
       reason?: string;
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
+      breakGlass?: boolean;
     }) => {
       const queue = await getQueue(input.companyId, input.key);
       if (!queue) throw notFound("Decision queue not found");
+      if (!input.breakGlass && !(await canActorAccessQueue(input.companyId, queue, input.authActor))) {
+        throw notFound("Decision queue not found");
+      }
       const sourceReadable = await canReadDecisionSource(
         db,
         input.authActor,
@@ -556,6 +764,8 @@ export function decisionQueueService(db: Db) {
       }
       return db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        await lockQueue(txDb, input.companyId, queue.id);
+        if (input.key === "prs" && input.sourceKind === "approval") await notifyApprovalQueueWork(txDb, input.companyId);
         const removed = await txDb.delete(decisionQueueItems).where(and(
           eq(decisionQueueItems.companyId, input.companyId),
           eq(decisionQueueItems.queueId, queue.id),
@@ -614,7 +824,7 @@ export function decisionQueueService(db: Db) {
       actor: DecisionMutationActor;
     }) => {
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
-      return db.transaction(async (tx) => {
+      const triage = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const lockKey = `decision-triage:${input.companyId}:${input.sourceKind}:${input.sourceId}`;
         await txDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
@@ -680,103 +890,44 @@ export function decisionQueueService(db: Db) {
         });
         return toTriage(row);
       });
-    },
-
-    materializeSeededQueues: async (companyId: string, items: AttentionItem[]) => {
-      if (items.length === 0) return;
-      const issueIds = [...new Set(items.map(itemIssueId).filter((id): id is string => Boolean(id)))];
-      const prIssueIds = new Set(issueIds.length === 0 ? [] : await db
-        .select({ issueId: issueWorkProducts.issueId })
-        .from(issueWorkProducts)
-        .where(and(
-          eq(issueWorkProducts.companyId, companyId),
-          eq(issueWorkProducts.type, "pull_request"),
-          inArray(issueWorkProducts.issueId, issueIds),
-        )).then((rows) => rows.map((row) => row.issueId)));
-
-      const matches = new Map<string, AttentionItem[]>();
-      for (const item of items) {
-        if (prIssueIds.has(itemIssueId(item) ?? "")) {
-          matches.set("prs", [...(matches.get("prs") ?? []), item]);
-        }
-        if (item.sourceKind === "issue_thread_interaction" && item.subject.metadata?.isPlanTarget === true) {
-          matches.set("plans", [...(matches.get("plans") ?? []), item]);
-        }
-        if (item.sourceKind === "issue_thread_interaction" && item.subject.metadata?.kind === "ask_user_questions") {
-          matches.set("questions", [...(matches.get("questions") ?? []), item]);
+      if (input.actor.actorType === "user" && input.actor.userId) {
+        const isTodayOrPast =
+          input.decideBy === "today" ||
+          (Boolean(input.decideBy && /^\d{4}-\d{2}-\d{2}$/.test(input.decideBy)) &&
+            Date.parse(`${input.decideBy}T23:59:59.999Z`) <=
+              Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), 23, 59, 59, 999));
+        if (isTodayOrPast) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "decide_by_today",
+            })
+            .catch(() => {});
+        } else if (input.snoozedUntil) {
+          void decisionPrioritizationService(db)
+            .recordBehaviorForCard({
+              companyId: input.companyId,
+              userId: input.actor.userId,
+              sourceKind: input.sourceKind,
+              sourceId: input.sourceId,
+              action: "snoozed",
+            })
+            .catch(() => {});
         }
       }
-
-      for (const seed of DECISION_QUEUE_SEEDS) {
-        const matchingItems = matches.get(seed.key) ?? [];
-        if (matchingItems.length === 0) continue;
-        await db.transaction(async (tx) => {
-          const txDb = tx as unknown as Db;
-          const insertedQueue = await txDb.insert(decisionQueues).values({
-            companyId,
-            key: seed.key,
-            title: seed.title,
-            description: seed.description,
-            createdByType: "system",
-            seedRules: seed.rules,
-            seedRulesEnabled: true,
-          }).onConflictDoNothing({ target: [decisionQueues.companyId, decisionQueues.key] }).returning();
-          const queue = insertedQueue[0] ?? await txDb.select().from(decisionQueues)
-            .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.key, seed.key)))
-            .then((rows) => rows[0] ?? null);
-          if (!queue || !queue.seedRulesEnabled) return;
-          if (insertedQueue[0]) {
-            await txDb.insert(decisionTriageEvents).values({
-              companyId,
-              queueId: queue.id,
-              action: "queue.seeded",
-              ...eventActorColumns(SYSTEM_ACTOR),
-              details: { key: seed.key, rules: seed.rules.map((rule) => rule.key) },
-            });
-            await recordActivity(txDb, SYSTEM_ACTOR, {
-              companyId,
-              action: "decision_queue.seeded",
-              entityType: "decision_queue",
-              entityId: queue.id,
-              details: { key: seed.key },
-            });
-          }
-          let insertedAnyItem = false;
-          for (const item of matchingItems) {
-            const inserted = await txDb.insert(decisionQueueItems).values({
-              companyId,
-              queueId: queue.id,
-              sourceKind: item.sourceKind,
-              sourceId: item.subject.id,
-              addedByType: "system",
-            }).onConflictDoNothing({
-              target: [decisionQueueItems.queueId, decisionQueueItems.sourceKind, decisionQueueItems.sourceId],
-            }).returning();
-            if (!inserted[0]) continue;
-            insertedAnyItem = true;
-            await txDb.insert(decisionTriageEvents).values({
-              companyId,
-              queueId: queue.id,
-              sourceKind: item.sourceKind,
-              sourceId: item.subject.id,
-              action: "queue_item.seeded",
-              ...eventActorColumns(SYSTEM_ACTOR),
-              details: { seedKey: seed.key },
-            });
-            await recordActivity(txDb, SYSTEM_ACTOR, {
-              companyId,
-              action: "decision_queue_item.seeded",
-              entityType: "decision_queue",
-              entityId: queue.id,
-              details: { sourceKind: item.sourceKind, sourceId: item.subject.id, seedKey: seed.key },
-            });
-          }
-          if (insertedAnyItem) {
-            await txDb.update(decisionQueues).set({ updatedAt: new Date() })
-              .where(and(eq(decisionQueues.companyId, companyId), eq(decisionQueues.id, queue.id)));
-          }
-        });
-      }
+      return triage;
     },
+
+    materializeSeedSources,
+    materializeSeededQueues: (companyId: string, items: AttentionItem[]) => materializeSeedSources(companyId, items.map(item => ({
+      sourceKind: item.sourceKind,
+      sourceId: item.subject.id,
+      issueId: itemIssueId(item),
+      isPlanTarget: item.subject.metadata?.isPlanTarget === true,
+      interactionKind: typeof item.subject.metadata?.kind === "string" ? item.subject.metadata.kind : undefined,
+    }))),
   };
 }

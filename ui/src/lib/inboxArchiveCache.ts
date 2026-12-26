@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from "react";
-import { hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { queryKeys } from "./queryKeys";
+
+export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
 export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, Issue[] | undefined]>;
 
@@ -11,6 +13,7 @@ const EMPTY_ARCHIVED_ISSUE_IDS: ReadonlySet<string> = new Set();
 
 type InboxArchiveGuardState = {
   issueIds: ReadonlySet<string>;
+  tokens: Map<string, symbol>;
   listeners: Set<() => void>;
   confirmationTimers: Map<string, ReturnType<typeof setTimeout>>;
   maximumTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -36,6 +39,7 @@ function getInboxArchiveGuard(companyId: string): InboxArchiveGuardState {
 
   const created: InboxArchiveGuardState = {
     issueIds: EMPTY_ARCHIVED_ISSUE_IDS,
+    tokens: new Map(),
     listeners: new Set(),
     confirmationTimers: new Map(),
     maximumTimers: new Map(),
@@ -60,12 +64,17 @@ function clearArchiveGuardTimer(
 
 export function beginLocalInboxArchive(companyId: string, issueId: string) {
   const state = getInboxArchiveGuard(companyId);
+  const token = Symbol();
+  state.tokens.set(issueId, token);
   clearArchiveGuardTimer(state.confirmationTimers, issueId);
   clearArchiveGuardTimer(state.maximumTimers, issueId);
 
   const issueIds = new Set(state.issueIds);
   issueIds.add(issueId);
   publishInboxArchiveGuard(state, issueIds);
+  return () => {
+    if (state.tokens.get(issueId) === token) clearLocalInboxArchive(companyId, issueId);
+  };
 }
 
 export function boundLocalInboxArchive(companyId: string, issueId: string) {
@@ -91,6 +100,7 @@ export function confirmLocalInboxArchive(companyId: string, issueId: string) {
 export function clearLocalInboxArchive(companyId: string, issueId: string) {
   const state = inboxArchiveGuards.get(companyId);
   if (!state) return;
+  state.tokens.delete(issueId);
   clearArchiveGuardTimer(state.confirmationTimers, issueId);
   clearArchiveGuardTimer(state.maximumTimers, issueId);
   if (!state.issueIds.has(issueId)) {
@@ -161,18 +171,6 @@ function inboxIssueQueryPrefixes(companyId: string) {
   ] as const;
 }
 
-/**
- * The cached queries under the inbox prefixes that hold issue lists. The mine
- * prefix also holds the unread issue ids, so they are refreshed with the list.
- */
-function issueListQueries(queryClient: QueryClient, companyId: string) {
-  const unreadIdsHash = hashKey(queryKeys.issues.inboxUnreadIssueIds(companyId));
-  return inboxIssueQueryPrefixes(companyId).flatMap((queryKey) =>
-    queryClient.getQueryCache().findAll({ queryKey })
-      .filter((query) => query.queryHash !== unreadIdsHash),
-  );
-}
-
 function resolveRestoreIndex(currentData: Issue[], previousData: Issue[], previousIndex: number) {
   for (let index = previousIndex - 1; index >= 0; index -= 1) {
     const beforeIndex = currentData.findIndex((issue) => issue.id === previousData[index]?.id);
@@ -199,7 +197,9 @@ export function snapshotInboxIssueCaches(
   queryClient: QueryClient,
   companyId: string,
 ): InboxIssueCacheSnapshot {
-  return issueListQueries(queryClient, companyId).map((query) => [query.queryKey, query.state.data as Issue[]]);
+  return inboxIssueQueryPrefixes(companyId).flatMap((queryKey) =>
+    queryClient.getQueriesData<Issue[]>({ queryKey }),
+  );
 }
 
 export function removeIssueFromInboxCaches(
@@ -207,8 +207,11 @@ export function removeIssueFromInboxCaches(
   companyId: string,
   issueId: string,
 ) {
-  for (const query of issueListQueries(queryClient, companyId)) {
-    queryClient.setQueryData<Issue[]>(query.queryKey, (cached) => cached?.filter((issue) => issue.id !== issueId));
+  for (const queryKey of inboxIssueQueryPrefixes(companyId)) {
+    queryClient.setQueriesData<Issue[]>(
+      { queryKey },
+      (cached) => cached?.filter((issue) => issue.id !== issueId),
+    );
   }
 }
 
@@ -240,6 +243,17 @@ export function invalidateInboxIssueQueries(queryClient: QueryClient, companyId:
       queryClient.invalidateQueries({ queryKey }),
     ),
     queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) }),
+    queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(companyId) }),
+  ]);
+}
+
+export function invalidateTaskArchiveQueries(queryClient: QueryClient, companyId: string) {
+  return Promise.all([
+    invalidateInboxIssueQueries(queryClient, companyId),
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.issues.list(companyId),
+      predicate: ({ queryKey }) => queryKey.includes(PERSONAL_ARCHIVE_QUERY_KEY),
+    }),
   ]);
 }
 
@@ -248,8 +262,10 @@ export function getIssuePresenceInActiveInboxCaches(
   companyId: string,
   issueId: string,
 ): "absent" | "present" | "unknown" {
-  const activeQueries = issueListQueries(queryClient, companyId)
-    .filter((query) => query.getObserversCount() > 0);
+  const activeQueries = inboxIssueQueryPrefixes(companyId).flatMap((queryKey) =>
+    queryClient.getQueryCache().findAll({ queryKey })
+      .filter((query) => query.getObserversCount() > 0),
+  );
   if (activeQueries.length === 0) return "unknown";
 
   const isPresent = activeQueries.some((query) => {

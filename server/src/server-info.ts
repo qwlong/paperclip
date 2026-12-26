@@ -160,9 +160,14 @@ export async function createServerInfoSnapshot(
 // on demand, throttled by a short TTL so frequent health polls don't spawn git
 // on every request. Callers that arrive while a refresh is running share it.
 const GIT_INFO_CACHE_TTL_MS = 3000;
-export const serverProcessStartedAt = new Date().toISOString();
+const processStartedAt = new Date().toISOString();
 let gitInfoCache: { value: Promise<ServerGitInfo>; expiresAt: number; settled: boolean } | null = null;
 let builtGitInfo: ServerGitInfo | null | undefined;
+
+// Lifecycle identity must not run the synchronous Git probes used by diagnostics.
+export function getServerProcessStartedAt(): string {
+  return processStartedAt;
+}
 
 export async function getServerInfoSnapshot(
   opts: {
@@ -177,7 +182,7 @@ export async function getServerInfoSnapshot(
     const buildCommit = parseBuildCommit((opts.buildCommitCommand ?? readBuildCommit)());
     builtGitInfo = buildCommit ? buildCommitGitInfo(buildCommit) : null;
   }
-  if (builtGitInfo) return { processStartedAt: serverProcessStartedAt, git: builtGitInfo };
+  if (builtGitInfo) return { processStartedAt, git: builtGitInfo };
 
   const now = opts.now ?? Date.now();
   if (!gitInfoCache || (gitInfoCache.settled && now >= gitInfoCache.expiresAt)) {
@@ -191,7 +196,7 @@ export async function getServerInfoSnapshot(
     });
     gitInfoCache = entry;
   }
-  return { processStartedAt: serverProcessStartedAt, git: await gitInfoCache.value };
+  return { processStartedAt, git: await gitInfoCache.value };
 }
 
 export function resetServerInfoCacheForTests(): void {

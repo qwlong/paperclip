@@ -13,6 +13,8 @@ import {
   interactionReplacesComposerSkip,
   interactionReadinessRefetchInterval,
   isDegenerateAskUserQuestions,
+  isDeferredConversationInteraction,
+  isIssueThreadInteraction,
   isSupersededByNewerSiblingInteraction,
   shouldHideInteractionCard,
   normalizeRequestConfirmationTargetHref,
@@ -21,6 +23,7 @@ import type {
   AskUserQuestionsInteraction,
   AskUserQuestionsQuestion,
   IssueThreadInteraction,
+  RecommendRoutineTemplateInteraction,
   RequestItemVerdictsInteraction,
 } from "./issue-thread-interactions";
 
@@ -63,6 +66,17 @@ describe("buildSuggestedTaskTree", () => {
 });
 
 describe("issue thread interaction helpers", () => {
+  it("allows recovery past dismissed ordinary reviews but retains protected action gates", () => {
+    const review = { ...pendingRequestConfirmationInteraction, dismissedAt: new Date(),
+      payload: { version: 1 as const, prompt: "Review completed work", target: { type: "custom" as const, key: "native_completion_review" } } };
+    expect(isDeferredConversationInteraction(review)).toBe(true);
+    expect(isDeferredConversationInteraction({ ...review, dismissedAt: null })).toBe(false);
+    expect(isDeferredConversationInteraction({ ...review, effectiveResolverPolicySource: "company_cap" })).toBe(false);
+    expect(isDeferredConversationInteraction({ ...pendingRequestConfirmationInteraction, dismissedAt: new Date() })).toBe(false);
+    expect(isDeferredConversationInteraction({ ...review, payload: { ...review.payload, toolAction: {} as never } })).toBe(false);
+    expect(isDeferredConversationInteraction({ ...review, payload: { ...review.payload, secretProposal: {} as never } })).toBe(false);
+  });
+
   it("replaces composer Skip only when the durable form has its own alternative path", () => {
     const base = {
       id: "interaction-1",
@@ -724,5 +738,84 @@ describe("interaction readiness polling", () => {
     expect(interactionReadinessRefetchInterval([pendingRequestConfirmationInteraction], 20_000)).toBe(20_000);
     expect(interactionReadinessRefetchInterval([{ ...preparing, status: "expired" }])).toBe(false);
     expect(interactionReadinessRefetchInterval(undefined)).toBe(false);
+  });
+});
+
+describe("recommend_routine_template helpers", () => {
+  function makeRecommendInteraction(
+    overrides: Partial<RecommendRoutineTemplateInteraction> = {},
+  ): RecommendRoutineTemplateInteraction {
+    return {
+      id: "interaction-recommend-1",
+      companyId: "company-1",
+      issueId: "issue-1",
+      kind: "recommend_routine_template",
+      status: "pending",
+      continuationPolicy: "none",
+      ...resolverPolicyFields,
+      createdAt: "2026-04-20T12:00:00.000Z",
+      updatedAt: "2026-04-20T12:00:00.000Z",
+      payload: {
+        version: 1,
+        templateKey: "paperclipai/routines/hourly-pr-followup",
+        templateSlug: "hourly-pr-followup",
+        templateName: "Hourly PR follow-up",
+        templateTagline: "Keeps open GitHub PRs moving.",
+        category: "engineering",
+        icon: "git-pull-request",
+        reason: "Helps keep PRs green.",
+        recommendedTitle: "Hourly PR follow-up",
+        instructions: "Check open PRs.",
+        schedule: { frequency: "hourly", minute: 0 },
+        cadenceLabel: "Every hour",
+        timezone: "America/Chicago",
+        requiredConnections: ["github"],
+        optionalConnections: [],
+        recommendedSkills: [],
+        setupFields: [],
+        setupValues: {},
+      },
+      result: null,
+      ...overrides,
+    };
+  }
+
+  it("recognizes recommend_routine_template and never hides or replaces composer Skip", () => {
+    const interaction = makeRecommendInteraction();
+    expect(isIssueThreadInteraction(interaction)).toBe(true);
+    expect(interactionReplacesComposerSkip(interaction)).toBe(false);
+    expect(shouldHideInteractionCard(interaction)).toBe(false);
+  });
+
+  it("summarizes pending, accepted, declined, and closed routine template recommendations", () => {
+    expect(buildIssueThreadInteractionSummary(makeRecommendInteraction())).toBe(
+      "Recommended routine: Hourly PR follow-up",
+    );
+    expect(
+      buildIssueThreadInteractionSummary(
+        makeRecommendInteraction({
+          status: "accepted",
+          result: {
+            version: 1,
+            decision: "accepted",
+            routineId: "00000000-0000-4000-8000-000000000099",
+            routineTitle: "Custom PR watcher",
+          },
+        }),
+      ),
+    ).toBe("Routine installed: Custom PR watcher");
+    expect(
+      buildIssueThreadInteractionSummary(
+        makeRecommendInteraction({
+          status: "rejected",
+          result: { version: 1, decision: "declined" },
+        }),
+      ),
+    ).toBe("Skipped routine recommendation");
+    expect(
+      buildIssueThreadInteractionSummary(
+        makeRecommendInteraction({ status: "cancelled" }),
+      ),
+    ).toBe("Routine recommendation closed");
   });
 });

@@ -1,11 +1,14 @@
-export { claudeSessionCwdMatchesExecutionTarget, execute, runClaudeLogin } from "./execute.js";
+export { claudeSessionCwdMatchesExecutionTarget, execute, filterRuntimeMcpServersForExecutionTarget, runClaudeLogin } from "./execute.js";
 export * from "./acp.js";
 export { getConfigSchema } from "./config-schema.js";
 export { listClaudeSkills, syncClaudeSkills } from "./skills.js";
-export { listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
+export { canDiscoverClaudeModels, listClaudeModels, refreshClaudeModels, resetClaudeModelsCacheForTests } from "./models.js";
 export { testEnvironment } from "./test.js";
 export {
+  claudeCliVersionAtLeast,
+  claudeCodeVersionForAgentSdk,
   claudeCommandSupportsEffortFlag,
+  minimumClaudeCliVersionForModel,
   resetClaudeCliCapabilitiesCacheForTests,
 } from "./cli-capabilities.js";
 export {
@@ -65,35 +68,21 @@ export type {
 } from "./setup-token-runner.js";
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
 import { sessionCodec as acpxSessionCodec } from "@paperclipai/adapter-utils/acpx-engine/session-codec";
+import { normalizeAdapterExecutionTargetSessionIdentity } from "@paperclipai/adapter-utils/execution-target";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-// Session params carry a nested remoteExecution identity for remote targets;
-// execute.ts compares it on the next heartbeat, so it must survive the codec.
-// Only the keys that identity comparison actually uses are kept: a same-named
-// object elsewhere in the runtime carries privateKey/knownHosts, and those must
-// never reach session_params_json.
-const REMOTE_EXECUTION_IDENTITY_KEYS = [
-  "transport",
-  "host",
-  "port",
-  "username",
-  "remoteCwd",
-  "providerKey",
-  "environmentId",
-  "leaseId",
-] as const;
-
-function readRemoteExecutionIdentity(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const identity: Record<string, unknown> = {};
-  for (const key of REMOTE_EXECUTION_IDENTITY_KEYS) {
-    if (record[key] !== undefined && record[key] !== null) identity[key] = record[key];
-  }
-  return Object.keys(identity).length > 0 ? identity : null;
+function remoteSessionMetadata(record: Record<string, unknown>): Record<string, unknown> {
+  const remoteExecution = normalizeAdapterExecutionTargetSessionIdentity(record.remoteExecution ?? record.remote_execution);
+  const conversationId = readNonEmptyString(record.sshClaudeConversationId);
+  const scope = readNonEmptyString(record.sshClaudeAccountScope);
+  return {
+    ...(remoteExecution ? { remoteExecution } : {}),
+    ...(conversationId && scope && /^[a-f0-9]{64}$/.test(conversationId) && /^[a-f0-9]{64}$/.test(scope)
+      ? { sshClaudeConversationId: conversationId, sshClaudeAccountScope: scope } : {}),
+  };
 }
 
 export const sessionCodec: AdapterSessionCodec = {
@@ -116,8 +105,6 @@ export const sessionCodec: AdapterSessionCodec = {
     // heartbeat can prove the saved session used the same MCP server set.
     const mcpServerIdentity =
       readNonEmptyString(record.mcpServerIdentity) ?? readNonEmptyString(record.mcp_server_identity);
-    const remoteExecution =
-      readRemoteExecutionIdentity(record.remoteExecution) ?? readRemoteExecutionIdentity(record.remote_execution);
     // Preserve the idle-resume timestamp written by execute.ts. Without it
     // sessionIdleMinutes is always null and adapterConfig.maxResumeIdleMinutes
     // can never fire.
@@ -125,13 +112,13 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(record.lastUsedAt) ?? readNonEmptyString(record.last_used_at);
     return {
       sessionId,
+      ...remoteSessionMetadata(record),
       ...(cwd ? { cwd } : {}),
       ...(promptBundleKey ? { promptBundleKey } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
       ...(mcpServerIdentity ? { mcpServerIdentity } : {}),
-      ...(remoteExecution ? { remoteExecution } : {}),
       ...(lastUsedAt ? { lastUsedAt } : {}),
     };
   },
@@ -151,19 +138,17 @@ export const sessionCodec: AdapterSessionCodec = {
     const repoRef = readNonEmptyString(params.repoRef) ?? readNonEmptyString(params.repo_ref);
     const mcpServerIdentity =
       readNonEmptyString(params.mcpServerIdentity) ?? readNonEmptyString(params.mcp_server_identity);
-    const remoteExecution =
-      readRemoteExecutionIdentity(params.remoteExecution) ?? readRemoteExecutionIdentity(params.remote_execution);
     const lastUsedAt =
       readNonEmptyString(params.lastUsedAt) ?? readNonEmptyString(params.last_used_at);
     return {
       sessionId,
+      ...remoteSessionMetadata(params),
       ...(cwd ? { cwd } : {}),
       ...(promptBundleKey ? { promptBundleKey } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       ...(repoUrl ? { repoUrl } : {}),
       ...(repoRef ? { repoRef } : {}),
       ...(mcpServerIdentity ? { mcpServerIdentity } : {}),
-      ...(remoteExecution ? { remoteExecution } : {}),
       ...(lastUsedAt ? { lastUsedAt } : {}),
     };
   },
