@@ -24,7 +24,7 @@ const NO_TASK_REPOSITORY: Record<string, number> = {
   "packages/adapter-utils/src/sandbox-managed-runtime.ts": 1,
   "packages/paperclip-runner/src/drivers/codex/codex-startup-trust.ts": 2,
   "server/src/instrumentation.ts": 1,
-  "server/src/server-info.ts": 3,
+  "server/src/server-info.ts": 1,
   "server/src/services/workspace-git-operation-scheduler.ts": 1,
   "server/src/version.ts": 1,
 };

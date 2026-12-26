@@ -9,10 +9,15 @@ import { DISPATCH_DECLINED_FOR_REPAIR_CODE, legacyControllerBootId } from "./leg
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { runProcessGroupAlive } from "./run-process-group.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { PRE_DISPATCH_RESOURCE_WAIT_SPECS } from "./pre-dispatch-execution-evidence.js";
+
+const RESOURCE_WAIT_ERROR_CODES = new Set<string>(PRE_DISPATCH_RESOURCE_WAIT_SPECS.flatMap(spec => spec.errorCodes));
 
 /** Recorded only after the adapter returned, setup failed, or a queued run was
- * cancelled, each before a provider process existed. */
+ * cancelled, each before a provider process existed. A resource wait records its
+ * own kind and has its own proof, so bootstrap evidence there is contradictory. */
 function provesNoProviderWork(run: typeof heartbeatRuns.$inferSelect) {
+  if (RESOURCE_WAIT_ERROR_CODES.has(run.errorCode ?? "")) return false;
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   return recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }

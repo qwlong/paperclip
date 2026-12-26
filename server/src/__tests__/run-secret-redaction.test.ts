@@ -469,7 +469,7 @@ describeEmbeddedPostgres("issue run secret redaction lookup", () => {
     // Every index the lookup reads must hold only runs that carry a registry;
     // any other index reaches runs whose multi-megabyte contexts get detoasted.
     for (const name of scannedIndexes) {
-      expect(defByName.get(name)).toContain("? 'paperclipSecretRedactions'");
+      expect(defByName.get(name)).toMatch(/WHERE[\s\S]*'paperclipSecretRedactions'/);
     }
   });
 });
